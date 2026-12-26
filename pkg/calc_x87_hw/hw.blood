@@ -67,6 +67,11 @@ pub fn hw_ext_tan(x: calc_soft87.Ext80, cw: u16) -> calc_soft87.Ext80 needs { X8
 
 test "hardware x87 shim responds on x86_64" {
     provide { X87Hw } {
+        if std.os.host_cpu() is .Aarch64 {
+            // No x87 unit on ARM64: the shim must say so, and there is nothing else to exercise.
+            assert !hw_supported()
+            return
+        }
         assert hw_supported()
         let x = calc_soft87.ext_from_f64(0.5)
         let hw_r = hw_ext_f2xm1(x, calc_soft87.CW_PC64_RN)
