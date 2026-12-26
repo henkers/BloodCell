@@ -49,6 +49,52 @@ test "xlsx roundtrip and formula" {
     }
 }
 
+fn parse_test_sheet(rows: str, budgets: calc_security.LoadBudgets) -> Result<SheetDoc, DocError> {
+    let xml_text = "<worksheet><sheetData>${rows}</sheetData></worksheet>"
+    let xml_b: [u8] = xml_text
+    parse_sheet_xml(xml_b, "Data", 1u32, [], Map.new<u32, str>(), [], budgets)
+}
+
+test "xlsx shared formulas expand to every member" {
+    let rows = "<row r=\"2\"><c r=\"C2\"><f t=\"shared\" ref=\"C2:C5\" si=\"0\">A2*2</f><v>5</v></c>"
+    rows.push("<c r=\"D2\"><f t=\"shared\" ref=\"D2:E3\" si=\"1\">IF($$A2&gt;B$$1,&quot;A2&quot;,'A2'!B2)</f><v>7</v></c>")
+    rows.push("<c r=\"E2\"><f t=\"shared\" si=\"1\"/><v>8</v></c></row>")
+    // Empty tag, open/close pair, plain value inside the range, member without a saved value.
+    rows.push("<row r=\"3\"><c r=\"C3\"><f t=\"shared\" si=\"0\"/><v>-6</v></c><c r=\"E3\"><f t=\"shared\" si=\"1\"></f><v>9</v></c></row>")
+    rows.push("<row r=\"4\"><c r=\"C4\"><v>1</v></c></row>")
+    rows.push("<row r=\"5\"><c r=\"C5\"><f t=\"shared\" si=\"0\"/></c></row>")
+    // A later master may reuse a group number; an unknown group stays a plain value.
+    rows.push("<row r=\"6\"><c r=\"C6\"><f t=\"shared\" ref=\"C6:C7\" si=\"0\">B6+1</f><v>1</v></c></row>")
+    rows.push("<row r=\"7\"><c r=\"C7\"><f t=\"shared\" si=\"0\"/><v>2</v></c><c r=\"D7\"><f t=\"shared\" si=\"9\"/><v>3</v></c></row>")
+    let sh = parse_test_sheet(rows, calc_security.LoadBudgets.default()).ok() ?? { assert false; return }
+    let want: Vec<str> = [
+        "=A2*2", "=IF($$A2>B$$1,\"A2\",'A2'!B2)", "=IF($$A2>C$$1,\"A2\",'A2'!C2)",
+        "=A3*2", "=IF($$A3>C$$1,\"A2\",'A2'!C3)", "", "=A5*2", "=B6+1", "=B7+1", "",
+    ]
+    assert sh.cells.len() == want.len()
+    for i in 0u64..want.len() { assert sh.cells[i].formula == want[i] }
+    assert sh.cells[3u64].origin is .FromFile
+    if sh.cells[3u64].value is .Number { v } { assert v == -6.0 } else { assert false }
+    assert sh.cells[5u64].origin is .Entered
+    assert sh.cells[6u64].origin is .OutOfDate
+
+    // Expanded members survive a save.
+    let doc = WorkbookDoc.new()
+    doc.sheets = [sh]
+    let bytes = write_xlsx(doc).ok() ?? { assert false; return }
+    let back = read_xlsx(bytes.view_of(), calc_security.LoadBudgets.default()).ok() ?? { assert false; return }
+    assert back.sheets[0u64].cells[3u64].formula == "=A3*2"
+}
+
+test "xlsx shared formula expansion is budgeted" {
+    let budgets = calc_security.LoadBudgets.default()
+    budgets.max_inflated_bytes = 7u64
+    let rows = "<c r=\"A1\"><f t=\"shared\" ref=\"A1:A3\" si=\"0\">B1*2</f></c><c r=\"A2\"><f t=\"shared\" si=\"0\"/></c>"
+    assert parse_test_sheet(rows, budgets) is .Ok(_)
+    rows.push("<c r=\"A3\"><f t=\"shared\" si=\"0\"/></c>")
+    assert parse_test_sheet(rows, budgets) is .Err(.BudgetExceeded)
+}
+
 test "csv roundtrip rfc4180" {
     let sh = SheetDoc.new("Data", 1u32)
     sh.cells.push(CellDoc { row: 1u32, col: 1u32, value: calc_value.val_text("a,b"), formula: "", num_fmt: "General", style_idx: 0u32, origin: .Entered })
@@ -109,6 +155,16 @@ test "real dnacalc fixtures load" {
         let xlsx_b = (try std.sys.Fs.read("${base}/dc_5sr/features.xlsx")).ok() ?? { assert false; return }
         let xdoc = read_xlsx(xlsx_b.view_of(), budgets).ok() ?? { assert false; return }
         assert xdoc.sheets.len() >= 1u64
+        // Data!C2:C5 is one shared formula.
+        let shared_seen: u32 = 0u32
+        for c in xdoc.sheets[0u64].cells {
+            if c.col == 3u32 && c.row >= 2u32 && c.row <= 5u32 {
+                assert c.formula == "=A${c.row}*2"
+                assert c.origin is .FromFile
+                shared_seen += 1u32
+            }
+        }
+        assert shared_seen == 4u32
 
         let xlsb_b = (try std.sys.Fs.read("${base}/dc_5sr/features.xlsb")).ok() ?? { assert false; return }
         let bdoc = read_xlsb_bytes(xlsb_b.view_of(), budgets).ok() ?? { assert false; return }

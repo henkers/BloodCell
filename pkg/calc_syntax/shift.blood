@@ -1,0 +1,165 @@
+namespace calc_syntax
+
+// Moves the relative references of a formula by a row/column offset, the way Excel
+// does when a formula is filled down or when a shared formula is applied to a member cell.
+
+fn shift_index(v: u32, is_abs: bool, delta: i64, max: u32) -> Option<u32> {
+    if is_abs { return .Some(v) }
+    let moved = v.to_i64() + delta
+    if moved < 1i64 || moved > max.to_i64() { return .None }
+    .Some(moved.to_u32())
+}
+
+fn col_part(col: u32, is_abs: bool) -> str {
+    let letters = calc_value.col_to_letters(col)
+    if is_abs { "$$${letters}" } else { letters }
+}
+
+fn row_part(row: u32, is_abs: bool) -> str {
+    if is_abs { "$$${row}" } else { "${row}" }
+}
+
+/// Shifts a single cell reference; `.None` when it leaves the grid.
+fn shift_cell(cell: (u32, u32, bool, bool), d_row: i64, d_col: i64) -> Option<str> {
+    let (row, col, abs_row, abs_col) = cell
+    let .Some(r) = shift_index(row, abs_row, d_row, calc_value.MAX_ROWS) else { return .None }
+    let .Some(c) = shift_index(col, abs_col, d_col, calc_value.MAX_COLUMNS) else { return .None }
+    let cp = col_part(c, abs_col)
+    let rp = row_part(r, abs_row)
+    .Some("${cp}${rp}")
+}
+
+/// Shifts a whole-column (`A:$C`) or whole-row (`1:$3`) range. The outer `.None` means the two
+/// texts are not such a range; the inner one means the range leaves the grid.
+fn shift_whole(lhs: str, rhs: str, d_row: i64, d_col: i64) -> Option<Option<str>> {
+    if is_col_only(lhs) is .Some((c1, a1)) {
+        let .Some((c2, a2)) = is_col_only(rhs) else { return .None }
+        let .Some(n1) = shift_index(c1, a1, d_col, calc_value.MAX_COLUMNS) else { return .Some(.None) }
+        let .Some(n2) = shift_index(c2, a2, d_col, calc_value.MAX_COLUMNS) else { return .Some(.None) }
+        let p1 = col_part(n1, a1)
+        let p2 = col_part(n2, a2)
+        return .Some(.Some("${p1}:${p2}"))
+    }
+    if is_row_only(lhs) is .Some((r1, a1)) {
+        let .Some((r2, a2)) = is_row_only(rhs) else { return .None }
+        let .Some(n1) = shift_index(r1, a1, d_row, calc_value.MAX_ROWS) else { return .Some(.None) }
+        let .Some(n2) = shift_index(r2, a2, d_row, calc_value.MAX_ROWS) else { return .Some(.None) }
+        let p1 = row_part(n1, a1)
+        let p2 = row_part(n2, a2)
+        return .Some(.Some("${p1}:${p2}"))
+    }
+    .None
+}
+
+/// True when the identifier ending at byte `end` names a function, sheet or table (or is part
+/// of a longer name containing `?`), so that text such as `LOG10` is not taken for a cell.
+/// A cell followed by a space and `(` is an intersection; only `LOG10` is both a function
+/// name and a valid cell address.
+fn is_name_use(b: [u8], start: u64, end: u64, text: str) -> bool {
+    if start > 0u64 && b[start - 1u64] == 63u8 { return true }
+    if end >= b.len { return false }
+    let next = b[end]
+    if next == 40u8 || next == 33u8 || next == 91u8 || next == 63u8 { return true }
+    if is_ws(next) && calc_value.ascii_eq_ci(text, "LOG10") {
+        let j = end
+        while j < b.len && is_ws(b[j]) { j += 1u64 }
+        return j < b.len && b[j] == 40u8
+    }
+    false
+}
+
+/// Shifts the references in `b[lo..hi]`, a stretch of formula text outside any `[...]`.
+fn shift_segment(mut out: std.bytes.Bytes, b: [u8], lo: u64, hi: u64, d_row: i64, d_col: i64) {
+    if lo >= hi { return }
+    let raw = std.bytes.Bytes.with_capacity(hi - lo)
+    raw.push_bytes(b[lo..hi])
+    let seg = (try raw.to_str()).ok() ?? ""
+    let toks = tokenize(seg)
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t = toks[i]
+        if t.kind is .Eof { break }
+        let text = if t.kind is .Ident | .Number { t.text(seg) } else { "" }
+        if !text.is_empty() && !is_name_use(b, lo + t.start, lo + t.end(), text) {
+            // `X:Y` with nothing in between moves (and falls off the grid) as one reference.
+            let rhs = ""
+            if i + 2u64 < n && toks[i + 1u64].kind is .Colon {
+                let r = toks[i + 2u64]
+                if r.kind is .Ident | .Number {
+                    let r_text = r.text(seg)
+                    if !is_name_use(b, lo + r.start, lo + r.end(), r_text) { rhs = r_text }
+                }
+            }
+            let cell = calc_value.parse_a1(text)
+            if !rhs.is_empty() {
+                let moved: Option<Option<str>> = .None
+                if cell is .Some(c1) {
+                    if calc_value.parse_a1(rhs) is .Some(c2) {
+                        moved = .Some(.None)
+                        if shift_cell(c1, d_row, d_col) is .Some(s1) {
+                            if shift_cell(c2, d_row, d_col) is .Some(s2) { moved = .Some(.Some("${s1}:${s2}")) }
+                        }
+                    }
+                } else {
+                    moved = shift_whole(text, rhs, d_row, d_col)
+                }
+                if moved is .Some(m) {
+                    out.push_str(m ?? "#REF!")
+                    i += 3u64
+                    continue
+                }
+            }
+            if cell is .Some(c) {
+                out.push_str(shift_cell(c, d_row, d_col) ?? "#REF!")
+                i += 1u64
+                continue
+            }
+        }
+        out.push_bytes(b[(lo + t.start)..(lo + t.end())])
+        i += 1u64
+    }
+}
+
+/// Rewrites `src` (with or without a leading `=`) as if it had been moved `d_row` rows down and
+/// `d_col` columns right. Relative references move, `$$`-anchored parts stay, and a reference
+/// pushed off the grid becomes `#REF!`. Everything else (sheet and table names, `[...]`
+/// specifiers, strings, function names, spacing) is copied unchanged.
+pub fn shift_formula(src: str, d_row: i64, d_col: i64) -> str {
+    let b: [u8] = src
+    let n = b.len
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let lo: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if ch == 34u8 || ch == 39u8 {
+            // String or quoted sheet name; a doubled quote just reopens it at once.
+            i += 1u64
+            while i < n && b[i] != ch { i += 1u64 }
+            i += 1u64
+        } else if ch == 91u8 {
+            shift_segment(mut out, b, lo, i, d_row, d_col)
+            // `[...]`: workbook index or structured reference; `'` escapes the next byte.
+            lo = i
+            let depth: u64 = 0u64
+            while i < n {
+                let c = b[i]
+                i += 1u64
+                if c == 39u8 { i += 1u64 }
+                else if c == 91u8 { depth += 1u64 }
+                else if c == 93u8 {
+                    depth -= 1u64
+                    if depth == 0u64 { break }
+                }
+            }
+            if i > n { i = n }
+            out.push_bytes(b[lo..i])
+            lo = i
+        } else {
+            i += 1u64
+        }
+    }
+    shift_segment(mut out, b, lo, n, d_row, d_col)
+    (try out.to_str()).ok() ?? ""
+}

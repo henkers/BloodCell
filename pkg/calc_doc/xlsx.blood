@@ -257,6 +257,13 @@ fn normalize_zip_part(base_dir: str, target: str) -> Result<str, DocError> {
     .Ok(raw)
 }
 
+/// First cell of a shared-formula group: the only one whose `<f>` carries the formula text.
+struct SharedMaster {
+    row: u32
+    col: u32
+    text: str
+}
+
 fn parse_sheet_xml(
     xml_bytes: [u8],
     name: str,
@@ -279,6 +286,10 @@ fn parse_sheet_xml(
     let c_style: u32 = 0u32
     let v_buf = ""
     let f_buf = ""
+    let f_si = ""            // shared-formula group of the current cell, "" when not shared
+    let f_is_master = false
+    let masters = Map.new<str, SharedMaster>()
+    let expanded_bytes: u64 = 0u64
     let depth: u32 = 0u32
     loop {
         let step = (try sc.next()).ok() ?? { return .Err(.XmlFailed) }
@@ -301,10 +312,16 @@ fn parse_sheet_xml(
                             let ss = attr_str(token, buf, "s")
                             c_style = std.num.parse_u32(ss) catch { _ => 0u32 }
                             v_buf = ""; f_buf = ""
+                            f_si = ""; f_is_master = false
                         } else if nm == "v" && in_c && !is_empty {
                             in_v = true
-                        } else if nm == "f" && in_c && !is_empty {
-                            in_f = true
+                        } else if nm == "f" && in_c {
+                            // Shared-formula members are usually empty tags: `<f t="shared" si="0"/>`.
+                            in_f = !is_empty
+                            if attr_str(token, buf, "t") == "shared" {
+                                f_si = attr_str(token, buf, "si")
+                                f_is_master = !attr_str(token, buf, "ref").is_empty()
+                            }
                         } else if nm == "t" && in_c && !is_empty {
                             in_t = true
                         } else if nm == "mergeCell" {
@@ -343,6 +360,19 @@ fn parse_sheet_xml(
                         else if nm == "c" && in_c {
                             in_c = false
                             if calc_value.parse_a1(c_ref) is .Some((row, col, _, _)) {
+                                if !f_si.is_empty() {
+                                    if !f_buf.is_empty() {
+                                        if f_is_master {
+                                            masters.insert(f_si.clone(), SharedMaster { row, col, text: f_buf.clone() })
+                                        }
+                                    } else if masters.get_cloned(f_si) is .Some(m) {
+                                        // One long master repeated by many tiny members must not exhaust memory.
+                                        expanded_bytes += m.text.len()
+                                        if expanded_bytes > budgets.max_inflated_bytes { return .Err(.BudgetExceeded) }
+                                        f_buf = calc_syntax.shift_formula(
+                                            m.text, row.to_i64() - m.row.to_i64(), col.to_i64() - m.col.to_i64())
+                                    }
+                                }
                                 let val = decode_xlsx_cell_val(c_type, v_buf, shared)
                                 let fmt_id = if c_style.to_u64() < xf_fmts.len { xf_fmts[c_style.to_u64()] } else { 0u32 }
                                 let nf = custom_fmts.get_cloned(fmt_id) ?? builtin_num_fmt(fmt_id)
