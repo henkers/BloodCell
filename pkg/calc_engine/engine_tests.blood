@@ -79,3 +79,36 @@ test "1000-cell chain DAG sanity" {
     recalc(mut eng)
     if eng.get_value(0u32, 1000u32, 1u32) is .Number { v } { assert v == 1000.0 } else { assert false }
 }
+
+fn cell_is(eng: WorkbookEngine, row: u32, col: u32, want: f64) -> bool {
+    if eng.get_value(0u32, row, col) is .Number { v } { v == want } else { false }
+}
+
+test "a precedent read both directly and through large ranges counts once" {
+    let eng = WorkbookEngine.new()
+    eng.set_value(0u32, 1u32, 1u32, calc_value.val_num(1.0))
+    eng.set_formula(0u32, 1u32, 2u32, "=A1")
+    // C1 reads B1 directly and in a range too large for inline edges; D1 reads it in two such ranges.
+    eng.set_formula(0u32, 1u32, 3u32, "=B1+SUM(B1:B200)")
+    eng.set_formula(0u32, 1u32, 4u32, "=SUM(B1:B200)+SUM(B1:B100)")
+    recalc(mut eng)
+    assert cell_is(eng, 1u32, 3u32, 2.0)
+    assert cell_is(eng, 1u32, 4u32, 2.0)
+    assert eng.cycle_cells.len() == 0u64
+}
+
+test "a doubly read precedent does not release its reader before later precedents" {
+    let eng = WorkbookEngine.new()
+    eng.set_value(0u32, 1u32, 1u32, calc_value.val_num(1.0))
+    eng.set_formula(0u32, 1u32, 2u32, "=A1")
+    // B200 settles two waves after B1.
+    eng.set_formula(0u32, 1u32, 6u32, "=A1*10")
+    eng.set_formula(0u32, 1u32, 7u32, "=F1*10")
+    eng.set_formula(0u32, 200u32, 2u32, "=G1")
+    eng.set_formula(0u32, 1u32, 3u32, "=B1+SUM(B1:B200)")
+    recalc(mut eng)
+    assert cell_is(eng, 1u32, 3u32, 102.0)
+    eng.set_value(0u32, 1u32, 1u32, calc_value.val_num(2.0))
+    recalc(mut eng)
+    assert cell_is(eng, 1u32, 3u32, 204.0)
+}

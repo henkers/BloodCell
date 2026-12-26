@@ -60,3 +60,42 @@ test "utf16 text, bounded regex, XXE-safe filterxml, and financial" {
     let nm = call_function("CUBEVALUE", [calc_value.val_text("conn")], mut env)
     assert nm is .NotModeled { .. }
 }
+
+test "RAND and RANDBETWEEN stay in range over the full generator state" {
+    let env = FuncEnv.default()
+    // First two draws of xorshift64* from the default seed, as 53-bit integers.
+    assert env.next_rand() * 9007199254740992.0 == 475497915171881.0
+    assert env.next_rand() * 9007199254740992.0 == 2982466348269523.0
+    for _ in 0u32..2000u32 {
+        if call_function("RAND", [], mut env) is .Number { v } { assert v >= 0.0 && v < 1.0 } else { assert false }
+        let die = call_function("RANDBETWEEN", [calc_value.val_num(1.0), calc_value.val_num(6.0)], mut env)
+        if die is .Number { v } { assert v >= 1.0 && v <= 6.0 && v == v.floor() } else { assert false }
+    }
+}
+
+fn lcm_of(xs: [f64]) -> calc_value.CellValue {
+    let env = FuncEnv.default()
+    let args: Vec<calc_value.CellValue> = []
+    for x in xs { args.push(calc_value.val_num(x)) }
+    call_function("LCM", args.view_of(), mut env)
+}
+
+fn is_num(v: calc_value.CellValue, want: f64) -> bool {
+    if v is .Number { v: got } { got == want } else { false }
+}
+
+test "LCM past 2^53 is #NUM! as in Excel, never an overflow" {
+    let limit = 9007199254740992.0
+    assert is_num(lcm_of([12.0, 18.0, 36.0]), 36.0)
+    assert is_num(lcm_of([4294967296.0, limit]), limit)
+    assert lcm_of([limit - 1.0, limit]) is .Error { e: .Num }
+    assert lcm_of([limit - 1.0, limit - 2.0]) is .Error { e: .Num }
+    assert lcm_of([limit + 2.0]) is .Error { e: .Num }
+    // A zero anywhere gives 0, but a negative number is still an error.
+    assert is_num(lcm_of([0.0, limit - 1.0, limit - 2.0]), 0.0)
+    assert is_num(lcm_of([limit - 1.0, limit - 2.0, 0.0]), 0.0)
+    assert lcm_of([1.0, 0.0, -0.5]) is .Error { e: .Num }
+    // Excel reduces from the last argument; rounding at 2^53 makes the order visible.
+    assert lcm_of([3.0, 3.0, 3002399751580331.0]) is .Error { e: .Num }
+    assert is_num(lcm_of([3002399751580331.0, 3.0, 3.0]), limit)
+}

@@ -52,6 +52,9 @@ pub fn round_away_zero(x: f64, digits: i64) -> Result<f64, calc_value.ExcelError
     calc_value.checked_number(r / scale)
 }
 
+/// 2^53: the largest argument and result Excel accepts for LCM.
+const LCM_LIMIT: f64 = 9007199254740992.0
+
 fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
     let a = a_in
     let b = b_in
@@ -472,13 +475,20 @@ pub fn eval_math(name: str, args: [calc_value.CellValue], mut env: FuncEnv) -> O
             match collect_numbers(args, false) {
                 .Err(e) => .Some(.Error { e })
                 .Ok(xs) => {
-                    let l: u64 = 1u64
+                    let has_zero = false
                     for x in xs {
-                        if x < 0.0 || x > 9.0e15 { return .Some(.Error { e: .Num }) }
-                        let v = x.trunc().to_u64()
-                        if v == 0u64 { return .Some(calc_value.val_num(0.0)) }
-                        let g = gcd_u64(l, v)
-                        l = (l / g) * v
+                        if x < 0.0 || x > LCM_LIMIT { return .Some(.Error { e: .Num }) }
+                        if x < 1.0 { has_zero = true }
+                    }
+                    if has_zero { return .Some(calc_value.val_num(0.0)) }
+                    // Excel reduces from the last value; rounding at 2^53 makes the order visible.
+                    let l: u64 = 1u64
+                    for i in 0u64..xs.len() {
+                        let v = xs[xs.len() - 1u64 - i].trunc().to_u64()
+                        // Both factors are at most 2^53, so only this product rounds.
+                        let product = (l / gcd_u64(l, v)).to_f64() * v.to_f64()
+                        if product > LCM_LIMIT { return .Some(.Error { e: .Num }) }
+                        l = product.to_u64()
                     }
                     .Some(calc_value.val_num(l.to_f64()))
                 }

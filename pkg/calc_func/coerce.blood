@@ -32,7 +32,7 @@ pub fn FuncEnv.next_rand(mut env: FuncEnv) -> f64 {
     x = x ^ (x << 25u64)
     x = x ^ (x >> 27u64)
     env.rng_state = x
-    let r = x * 2685821657736338717u64
+    let r = x.wrapping_mul(2685821657736338717u64)
     (r >> 11u64).to_f64() * (1.0 / 9007199254740992.0)
 }
 

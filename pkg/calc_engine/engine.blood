@@ -364,12 +364,20 @@ fn build_waves(eng: WorkbookEngine, pending: [u64]) -> (Vec<Vec<u64>>, Vec<u64>)
     let dirty_set = Set.new<u64>()
     for k in pending { dirty_set.insert(k) }
     let indeg = Map.new<u64, u32>()
+    // Readers of each dirty cell, one entry per reader however many of its references reach the
+    // cell, so that releasing a reader below undoes exactly what was counted here.
+    let readers = Map.new<u64, Vec<u64>>()
     let cur_wave: Vec<u64> = []
     for k in pending {
         let precs = dirty_precedents(eng, k, dirty_set, pending)
         let d = precs.len().to_u32()
         indeg.insert(k, d)
         if d == 0u32 { cur_wave.push(k) }
+        for p in precs {
+            let rlist = readers.remove(p) ?? []
+            rlist.push(k)
+            readers.insert(p, rlist)
+        }
     }
     let waves: Vec<Vec<u64>> = []
     let placed = Set.new<u64>()
@@ -377,24 +385,10 @@ fn build_waves(eng: WorkbookEngine, pending: [u64]) -> (Vec<Vec<u64>>, Vec<u64>)
         let next_wave: Vec<u64> = []
         for k in cur_wave {
             placed.insert(k)
-            if eng.rev_deps.get_cloned(k) is .Some(rlist) {
-                for dep in rlist {
-                    if dirty_set.contains(dep) && !placed.contains(dep) {
-                        let nd = (indeg.get_cloned(dep) ?? 1u32) - 1u32
-                        indeg.insert(dep, nd)
-                        if nd == 0u32 { push_unique_u64(mut next_wave, dep) }
-                    }
-                }
-            }
-            let (sh, r, c) = calc_fml.unpack_cell_key(k)
-            if (try calc_value.CellKey.new(calc_value.SheetId.new(sh), r, c)).ok() is .Some(ck) {
-                for rd in eng.range_deps {
-                    if rd.area.contains(ck) && dirty_set.contains(rd.owner) && !placed.contains(rd.owner) {
-                        let nd = (indeg.get_cloned(rd.owner) ?? 1u32) - 1u32
-                        indeg.insert(rd.owner, nd)
-                        if nd == 0u32 { push_unique_u64(mut next_wave, rd.owner) }
-                    }
-                }
+            for dep in readers.remove(k) ?? [] {
+                let nd = (indeg.get_cloned(dep) ?? 1u32) - 1u32
+                indeg.insert(dep, nd)
+                if nd == 0u32 { next_wave.push(dep) }
             }
         }
         waves.push(cur_wave)
