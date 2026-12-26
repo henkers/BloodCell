@@ -621,17 +621,10 @@ pub fn eval_math(name: str, args: [calc_value.CellValue], mut env: FuncEnv) -> O
         "SUMIFS" => {
             if args.len < 3u64 || (args.len % 2u64) == 0u64 { return .Some(.Error { e: .Value }) }
             let sum_range = flatten_values(args[0u64])
-            let n = sum_range.len()
-            let pairs = (args.len - 1u64) / 2u64
+            let pairs = criteria_pairs(args[1u64..args.len])
             let acc = 0.0
-            for i in 0u64..n {
-                let ok = true
-                for p in 0u64..pairs {
-                    let cr = flatten_values(args[1u64 + p * 2u64])
-                    let cv = first_scalar(args[2u64 + p * 2u64])
-                    if i >= cr.len() || !criteria_matches(cr[i], cv) { ok = false; break }
-                }
-                if ok {
+            for i in 0u64..sum_range.len() {
+                if all_criteria_match(pairs.view_of(), i) {
                     if sum_range[i] is .Number { v } { acc = calc_soft87.x87_add(acc, v) }
                 }
             }

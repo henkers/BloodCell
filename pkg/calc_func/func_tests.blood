@@ -99,3 +99,18 @@ test "LCM past 2^53 is #NUM! as in Excel, never an overflow" {
     assert lcm_of([3.0, 3.0, 3002399751580331.0]) is .Error { e: .Num }
     assert is_num(lcm_of([3002399751580331.0, 3.0, 3.0]), limit)
 }
+
+test "COUNTIFS and SUMIFS combine criteria pairs row by row" {
+    let env = FuncEnv.default()
+    let n = make_f64_array(4u32, 1u32, [1.0, 2.0, 3.0, 4.0])
+    let k = make_array(4u32, 1u32, [calc_value.val_text("x"), calc_value.val_text("y"), calc_value.val_text("x"), calc_value.val_text("x")])
+    let x = calc_value.val_text("x")
+    let gt1 = calc_value.val_text(">1")
+    assert is_num(call_function("COUNTIFS", [k.clone(), x.clone()], mut env), 3.0)
+    assert is_num(call_function("COUNTIFS", [k.clone(), x.clone(), n.clone(), gt1.clone()], mut env), 2.0)
+    assert is_num(call_function("SUMIFS", [n.clone(), k.clone(), x.clone(), n.clone(), gt1.clone()], mut env), 7.0)
+    // Only numbers are summed, and an unpaired criteria range is an error.
+    assert is_num(call_function("SUMIFS", [k.clone(), n.clone(), gt1.clone()], mut env), 0.0)
+    assert call_function("COUNTIFS", [k.clone(), x.clone(), n.clone()], mut env) is .Error { e: .Value }
+    assert call_function("SUMIFS", [n.clone(), k.clone()], mut env) is .Error { e: .Value }
+}

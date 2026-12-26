@@ -112,3 +112,21 @@ test "a doubly read precedent does not release its reader before later precedent
     recalc(mut eng)
     assert cell_is(eng, 1u32, 3u32, 204.0)
 }
+
+test "COUNTIFS and SUMIFS over whole columns read each criteria range once" {
+    // Quadratic work here means 2^40 cell copies, which never finishes.
+    let eng = WorkbookEngine.new()
+    let data = eng.ensure_sheet("Data")
+    for r in 1u32..301u32 {
+        eng.set_value(data, r, 1u32, calc_value.val_num(r.to_f64()))
+        eng.set_value(data, r, 2u32, calc_value.val_text(if r % 3u32 == 0u32 { "a" } else { "b" }))
+    }
+    eng.set_formula(0u32, 1u32, 1u32, "=COUNTIFS(Data!A:A,\">20\",Data!B:B,\"<>a\")")
+    eng.set_formula(0u32, 2u32, 1u32, "=SUMIFS(Data!A:A,Data!B:B,\"a\",Data!A:A,\"<=9\")")
+    // Blank cells below the data satisfy "<>a".
+    eng.set_formula(0u32, 3u32, 1u32, "=COUNTIFS(Data!B:B,\"<>a\")")
+    recalc(mut eng)
+    assert cell_is(eng, 1u32, 1u32, 186.0)
+    assert cell_is(eng, 2u32, 1u32, 18.0)
+    assert cell_is(eng, 3u32, 1u32, 1048476.0)
+}

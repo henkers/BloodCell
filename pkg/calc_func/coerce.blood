@@ -425,6 +425,29 @@ pub fn criteria_matches(cell: calc_value.CellValue, crit: calc_value.CellValue) 
     }
 }
 
+/// One `range, criterion` argument pair of COUNTIFS or SUMIFS.
+struct CriteriaPair {
+    range: Vec<calc_value.CellValue>
+    crit: calc_value.CellValue
+}
+
+/// Reads the pairs once, before any row loop: a whole-column range has 2^20 cells.
+fn criteria_pairs(args: [calc_value.CellValue]) -> Vec<CriteriaPair> {
+    let out: Vec<CriteriaPair> = []
+    for p in 0u64..(args.len / 2u64) {
+        out.push(CriteriaPair { range: flatten_values(args[p * 2u64]), crit: first_scalar(args[p * 2u64 + 1u64]) })
+    }
+    out
+}
+
+/// True when position `i` lies in every range and meets its criterion.
+fn all_criteria_match(pairs: [CriteriaPair], i: u64) -> bool {
+    for p in pairs {
+        if i >= p.range.len() || !criteria_matches(p.range[i], p.crit) { return false }
+    }
+    true
+}
+
 /// Checks if a criteria string contains unescaped wildcard characters (`*` or `?`).
 pub fn has_wildcard(s: str) -> bool {
     let b: [u8] = s
