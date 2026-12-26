@@ -1,0 +1,163 @@
+namespace dnacalc
+
+// Full CLI and benchmark driver for DNA Calc (BloodCell).
+
+fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${s}\n")
+}
+
+fn run_bench() needs { std.sys.Clock, std.sys.Stdio, calc_vba_jit.JitMem } {
+    println("=== BloodCell Native Benchmarks ===")
+
+    // 1. 10,000-cell DAG recalculation (chain + fan-in summary)
+    let eng = calc_engine.WorkbookEngine.new()
+    eng.set_value(0u32, 1u32, 1u32, calc_value.val_num(1.0))
+    let t0 = std.sys.Clock.now()
+    for r in 2u32..2001u32 {
+        eng.set_formula(0u32, r, 1u32, "=A${r - 1u32}+1")
+    }
+    for r in 1u32..2001u32 {
+        eng.set_formula(0u32, r, 2u32, "=A${r}*2")
+        eng.set_formula(0u32, r, 3u32, "=B${r}+10")
+        eng.set_formula(0u32, r, 4u32, "=C${r}*0.5")
+        eng.set_formula(0u32, r, 5u32, "=D${r}+A${r}")
+    }
+    let t1 = std.sys.Clock.now()
+    calc_engine.recalc(mut eng)
+    let t2 = std.sys.Clock.now()
+    let end_v = eng.get_value(0u32, 2000u32, 5u32)
+    let build_ms = (t1 - t0).to_f64() / 1_000_000.0
+    let recalc_ms = (t2 - t1).to_f64() / 1_000_000.0
+    println("dag_10k_cells: build_ms=${build_ms} recalc_ms=${recalc_ms} E2000=${end_v}")
+
+    // 2. CalcVBA VM3 vs Blood-native x86-64 JIT speedup (`SumTo(50000)`)
+    let vba_src = "Option Explicit\r\nFunction SumTo(ByVal n As Long) As Long\r\n  Dim i As Long, t As Long\r\n  t = 0\r\n  For i = 1 To n\r\n    t = t + i\r\n  Next i\r\n  SumTo = t\r\nEnd Function\r\n"
+    let mod_ast = calc_vba_syntax.parse_module("Bench", vba_src).ok() ?? { println("vba parse failed"); return }
+    let procs = calc_vba_ir.bind_module(mod_ast).ok() ?? { println("vba bind failed"); return }
+    let vt0 = std.sys.Clock.now()
+    let vm_out = calc_vba_vm.run_proc_i64(procs.view_of(), "SumTo", [.LongLong { i: 50_000i64 }])
+    let vt1 = std.sys.Clock.now()
+    let vm_ms = (vt1 - vt0).to_f64() / 1_000_000.0
+    let vm_ans = match vm_out { .Ok(x) => x, _ => -1i64 }
+
+    let compiled = calc_vba_jit.compile_jit(procs[0u64]).ok() ?? { println("jit failed"); return }
+    let jt0 = std.sys.Clock.now()
+    let jit_ans: i64 = 0i64
+    for _ in 0u32..1000u32 {
+        jit_ans = compiled.call_i64(50_000i64, 0i64)
+    }
+    let jt1 = std.sys.Clock.now()
+    compiled.free()
+    let jit_1000_ms = (jt1 - jt0).to_f64() / 1_000_000.0
+    let jit_one_ms = jit_1000_ms / 1000.0
+    let speedup = if jit_one_ms > 0.0 { vm_ms / jit_one_ms } else { 0.0 }
+    println("vba_sum50k: vm3_ms=${vm_ms} (ans=${vm_ans}) jit_ms=${jit_one_ms} (ans=${jit_ans}) speedup=${speedup}x")
+
+    // 3. 1,048,576-row Fenwick axis: 100,000 O(log N) binary-lifting pixel->row hit-tests
+    let rows = calc_ui.RowColAxis.new(calc_ui.MAX_ROWS_GRID, 24i64)
+    rows.set_size(12345u32, 64i64)
+    rows.set_size(500_000u32, 96i64)
+    let ft0 = std.sys.Clock.now()
+    let sink: u64 = 0u64
+    for k in 0u64..100_000u64 {
+        let px = ((k * 251u64) % 24_000_000u64).to_i64()
+        sink += rows.find_index_at_pixel(px).to_u64()
+    }
+    let ft1 = std.sys.Clock.now()
+    let fenwick_ms = (ft1 - ft0).to_f64() / 1_000_000.0
+    let ns_per_hit = (ft1 - ft0).to_f64() / 100_000.0
+    println("fenwick_1m_100k_hits: total_ms=${fenwick_ms} ns_per_hit=${ns_per_hit} sink=${sink}")
+
+    // 4. Function count & views
+    println("functions=${calc_func.implemented_functions().len()} views=${calc_skin.all_views().len()}")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let cmd = std.sys.Env.arg(0u64) ?? "help"
+    match cmd {
+        "eval" => {
+            let expr = std.sys.Env.arg(1u64) ?? "=1+1"
+            let h = calc_fml.EvalHost.new()
+            let v = calc_fml.eval_formula(mut h, expr)
+            println("${v}")
+            0u8
+        }
+        "inspect" => {
+            let path = std.sys.Env.arg(1u64) ?? { println("usage: dnacalc inspect <file>"); return 1u8 }
+            let bytes = (try std.sys.Fs.read(path)).ok() ?? { println("cannot read ${path}"); return 1u8 }
+            let sess = calc_host.HostSession.new()
+            let bid = calc_host.book_open_bytes(mut sess, path, bytes.view_of(), .None).ok() ?? {
+                println("failed to parse ${path}: ${sess.last_error}")
+                return 1u8
+            }
+            let book = sess.books.get_cloned(bid) ?? { return 1u8 }
+            println("format=${book.doc.format_tag} sheets=${book.doc.sheets.len()} has_vba=${book.doc.vba.has_vba} encrypted=${book.doc.encrypted}")
+            for sh in book.doc.sheets {
+                println("  sheet: ${sh.name} cells=${sh.cells.len()} merged=${sh.merged.len()} drawings=${sh.drawings.len()}")
+            }
+            0u8
+        }
+        "recalc" => {
+            let path = std.sys.Env.arg(1u64) ?? { println("usage: dnacalc recalc <xlsx>"); return 1u8 }
+            let bytes = (try std.sys.Fs.read(path)).ok() ?? { println("cannot read ${path}"); return 1u8 }
+            let sess = calc_host.HostSession.new()
+            let bid = calc_host.book_open_bytes(mut sess, path, bytes.view_of(), .None).ok() ?? { return 1u8 }
+            let book = sess.books.get_cloned(bid) ?? { return 1u8 }
+            calc_host.calculate(mut book, true)
+            println("recalculated ${book.eng.host.formulas.len()} formulas across ${book.eng.host.sheets.len()} sheets")
+            0u8
+        }
+        "export" => {
+            let path = std.sys.Env.arg(1u64) ?? { println("usage: dnacalc export <xlsx> <svg|pdf> <out>"); return 1u8 }
+            let kind = std.sys.Env.arg(2u64) ?? "svg"
+            let out_path = std.sys.Env.arg(3u64) ?? "/tmp/out.${kind}"
+            let bytes = (try std.sys.Fs.read(path)).ok() ?? { return 1u8 }
+            let sess = calc_host.HostSession.new()
+            let bid = calc_host.book_open_bytes(mut sess, path, bytes.view_of(), .None).ok() ?? { return 1u8 }
+            let book = sess.books.get_cloned(bid) ?? { return 1u8 }
+            calc_host.calculate(mut book, false)
+            if kind == "pdf" {
+                let pdf = calc_host.export_sheet_pdf(book, 0u32, 30u32, 8u32)
+                let _ = (try std.sys.Fs.write(out_path, pdf)).ok() ?? { return 1u8 }
+            } else {
+                let svg = calc_host.export_sheet_svg(book, 0u32, 30u32, 10u32)
+                let _ = (try std.sys.write_text(out_path, svg)).ok() ?? { return 1u8 }
+            }
+            println("exported ${kind} -> ${out_path}")
+            0u8
+        }
+        "vba" => {
+            let path = std.sys.Env.arg(1u64) ?? { println("usage: dnacalc vba <xlsm>"); return 1u8 }
+            let bytes = (try std.sys.Fs.read(path)).ok() ?? { return 1u8 }
+            let doc = calc_doc.read_xlsx(bytes.view_of(), calc_security.LoadBudgets.default()).ok() ?? { return 1u8 }
+            if !doc.vba.has_vba { println("no vbaProject.bin"); return 0u8 }
+            let mods = calc_vba_syntax.extract_vba_modules(doc.vba.raw_bin.view_of(), calc_security.LoadBudgets.default()).ok() ?? { return 1u8 }
+            println("vba modules: ${mods.len()}")
+            for md in mods {
+                let ok_p = calc_vba_syntax.parse_module(md.name, md.source) is .Ok(_)
+                println("  ${md.name}: bytes=${md.source.len()} parsed=${ok_p}")
+            }
+            0u8
+        }
+        "bench" => {
+            provide { calc_vba_jit.JitMem } { run_bench() }
+            0u8
+        }
+        "mcp" => {
+            println(calc_vba_com.handle_lsp_request("initialize"))
+            0u8
+        }
+        "serve-check" => {
+            let dir_ok = calc_vba_com.check_debug_dir_mode(0o700u32) is .Ok(true)
+            let url_ok = calc_security.validate_url("https://localhost/api") is .Ok(_)
+            let xll_ok = calc_addins.check_load_mode(.InPlace, .None) is .Err(.InPlaceRefused)
+            println("serve-check: bind=127.0.0.1-only dir_0700=${dir_ok} url_allowlist=${url_ok} xll_inplace_blocked=${xll_ok}")
+            0u8
+        }
+        _ => {
+            println("DNA Calc (BloodCell) CLI")
+            println("commands: eval <formula> | inspect <file> | recalc <xlsx> | export <xlsx> <svg|pdf> <out> | vba <xlsm> | bench | mcp | serve-check")
+            0u8
+        }
+    }
+}

@@ -1,0 +1,15 @@
+/// `calc_tui`: Whole-cell integer terminal spreadsheet UI built on Blood's `pkg/tui`
+/// and `pkg/terminal`, with ANSI escape sanitization and view switching.
+Package {
+    name: "calc_tui"
+    src: "."
+    caps: [.Env]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_host" }
+        Dep { name: "calc_skin" }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

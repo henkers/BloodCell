@@ -1,0 +1,28 @@
+/// `dnacalc`: Full BloodCell CLI (`eval`, `recalc`, `inspect`, `export`, `vba`, `bench`, `mcp`, `serve-check`).
+Package {
+    name: "dnacalc"
+    src: "."
+    entry: "dnacalc.main"
+    caps: [.Env, .Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_soft87" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_func" }
+        Dep { name: "calc_fml" }
+        Dep { name: "calc_engine" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_doc" }
+        Dep { name: "calc_host" }
+        Dep { name: "calc_vba_syntax" }
+        Dep { name: "calc_vba_ir" }
+        Dep { name: "calc_vba_vm" }
+        Dep { name: "calc_vba_jit", allow_ffi: true }
+        Dep { name: "calc_vba_com" }
+        Dep { name: "calc_forms" }
+        Dep { name: "calc_addins", allow_ffi: true }
+        Dep { name: "calc_skin" }
+        Dep { name: "calc_ui" }
+    ]
+    ffi: Ffi {}
+}

@@ -1,0 +1,55 @@
+namespace calc_ui
+
+test "1M-row Fenwick axis O(log N) prefix sum, resize, hit-test, and zero-alloc viewport" {
+    let rows = RowColAxis.new(MAX_ROWS_GRID, 24i64)
+    let cols = RowColAxis.new(MAX_COLS_GRID, 88i64)
+
+    // Exact default hit-test at row 500,000
+    assert rows.prefix_sum(500_000u32) == 12_000_000i64
+    assert rows.find_index_at_pixel(12_000_000i64) == 500_000u32
+    assert rows.find_index_at_pixel(12_000_023i64) == 500_000u32
+    assert rows.find_index_at_pixel(12_000_024i64) == 500_001u32
+
+    // Resize row 100 to 100px (+76px delta) -> propagates in O(log 1M) to row 900,000!
+    rows.set_size(100u32, 100i64)
+    assert rows.size_of(100u32) == 100i64
+    assert rows.prefix_sum(101u32) == 101i64 * 24i64 + 76i64
+    assert rows.prefix_sum(900_000u32) == 900_000i64 * 24i64 + 76i64
+    assert rows.find_index_at_pixel(100i64 * 24i64 + 99i64) == 100u32
+    assert rows.find_index_at_pixel(100i64 * 24i64 + 100i64) == 101u32
+
+    // Restore uniform rows & verify steady-state zero-heap-allocation viewport cull!
+    rows.set_size(100u32, 24i64)
+    let vc = ViewportCache.with_capacity(2048u64)
+    // Warm one frame
+    update_viewport_zero_alloc(mut vc, rows, cols, 0i64, 5_000_000i64, 1280i64, 720i64, 208_335u32, 2u32, 0xFFFFFFFFu32, 0xFF000000u32)
+    let before = std.perf.heap_allocs()
+    for step in 0i64..20i64 {
+        update_viewport_zero_alloc(mut vc, rows, cols, step * 40i64, 5_000_000i64 + step * 120i64, 1280i64, 720i64, 208_335u32, 2u32, 0xFFFFFFFFu32, 0xFF000000u32)
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert vc.len > 0u64
+
+    // Sparse 64x16 dirty tile cache
+    let tiles = DirtyTileSet.new()
+    tiles.mark_cell(500_000u32, 12u32)
+    assert tiles.is_dirty(500_010u32, 15u32)
+    assert !tiles.is_dirty(500_100u32, 15u32)
+}
+
+test "headless pkg/ui frame step and Mac multi-window/openURLs state" {
+    let sh = ui.Window.headless_with(ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {}, ui.Capabilities.from_bits(ui.CAP_UI_SCALE))
+    let app = AppState.new(.MacOs)
+    let scene = ui.Scene.open<UiMsg>(64u64, 960.0, 640.0)
+    scene.input_with(mut app, .Tick { now_ns: 1_000_000u64 }, app_draw, app_on)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, app_draw)
+    assert sh.core.gpu.error is .None
+
+    apply_msg(mut app, .NewWindow)
+    assert app.window_count == 2u32
+    apply_msg(mut app, .OpenFile { path: "/tmp/budget.xlsx" })
+    assert app.last_opened_path == "/private/tmp/budget.xlsx"
+    apply_msg(mut app, .QuitAll)
+    assert app.should_quit
+}

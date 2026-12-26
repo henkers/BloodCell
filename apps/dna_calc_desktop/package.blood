@@ -1,0 +1,13 @@
+/// `dna_calc_desktop`: Native GPU desktop application for DNA Calc (BloodCell)
+/// powered by Blood's `pkg/ui` (Metal on macOS, D3D12 on Windows, optional wgpu on Linux).
+Package {
+    name: "dna_calc_desktop"
+    src: "."
+    entry: "dna_calc_desktop.main"
+    caps: []
+    deps: [
+        Dep { name: "calc_skin" }
+        Dep { name: "calc_ui" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

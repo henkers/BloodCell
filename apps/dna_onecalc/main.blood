@@ -1,0 +1,19 @@
+namespace dna_onecalc
+
+fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${s}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let expr = std.sys.Env.arg(0u64) ?? "=IF(10>5, SUM(10, 20, 12), 1/0)"
+    let h = calc_fml.EvalHost.new()
+    let val = calc_fml.eval_formula(mut h, expr)
+    let steps = calc_fml.formula_steps(mut h, expr)
+    let spans = calc_syntax.highlight(expr)
+    let comps = calc_fml.complete(h, "=XLO", 4u64)
+    println("DNA Calc - Formula Explorer (BloodCell Level-0)")
+    println("formula: ${expr}")
+    println("result:  ${val}")
+    println("steps:   ${steps.len()}  tokens: ${spans.len()}  completions(=XLO): ${comps.len()}")
+    0u8
+}

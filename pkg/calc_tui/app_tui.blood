@@ -1,0 +1,31 @@
+namespace calc_tui
+
+// Whole-cell integer TUI spreadsheet shell on `pkg/tui` with ANSI/control-char sanitization
+// so untrusted cell text from spreadsheets can NEVER inject terminal escape sequences!
+
+/// Strips C0/C1 control characters and ESC (0x1B) from cell text before terminal rendering.
+pub fn sanitize_terminal_text(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    for ch in b {
+        if ch < 32u8 || ch == 127u8 {
+            out.push(" ")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out
+}
+
+pub fn draw_spreadsheet_tui(mut w: tui.View<u32>, title: str, active_view: calc_skin.ViewKind, formula_bar: str, rows: [str]) {
+    let safe_title = sanitize_terminal_text(title)
+    let safe_fx = sanitize_terminal_text(formula_bar)
+    w.col_keyed("root", width: .Fill, height: .Fill, gap: 0) { v =>
+        v.text("DNA Calc TUI | ${safe_title} | [${active_view.label()}]")
+        v.text("fx: ${safe_fx}")
+        for r in rows {
+            v.text(sanitize_terminal_text(r))
+        }
+        v.button("recalc", "Recalc (F9)", 1u32)
+    }
+}

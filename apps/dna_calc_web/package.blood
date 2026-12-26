@@ -1,0 +1,22 @@
+/// `dna_calc_web`: WASM32 cdylib bundle exporting workbook, skin-IR views,
+/// and formula evaluation entrypoints (`caps: []`, zero OS dependencies).
+Package {
+    name: "dna_calc_web"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_soft87" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_func" }
+        Dep { name: "calc_fml" }
+        Dep { name: "calc_engine" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_doc" }
+        Dep { name: "calc_host" }
+        Dep { name: "calc_skin" }
+    ]
+    ffi: Ffi {
+        symbols: ["bc_web_*"]
+    }
+}

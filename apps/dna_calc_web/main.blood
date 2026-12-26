@@ -1,0 +1,42 @@
+namespace dna_calc_web
+
+@export("bc_web_version")
+pub fn bc_web_version() -> u32 {
+    1u32
+}
+
+@export("bc_web_view_count")
+pub fn bc_web_view_count() -> u32 {
+    calc_skin.all_views().len().to_u32()
+}
+
+@export("bc_web_function_count")
+pub fn bc_web_function_count() -> u32 {
+    calc_func.implemented_functions().len().to_u32()
+}
+
+@export("bc_web_eval_utf8")
+pub fn bc_web_eval_utf8(formula_utf8: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 {
+    let f = (try std.text.from_utf8_slice(formula_utf8)).ok() ?? { return 1i32 }
+    let sess = calc_host.HostSession.new()
+    let bid = calc_host.book_new(mut sess)
+    let book = sess.books.get_cloned(bid) ?? { return 1i32 }
+    if calc_host.enter_cell(mut book, "A1", f) is .Err(_) { return 2i32 }
+    calc_host.calculate(mut book, false)
+    let v = book.eng.get_value(0u32, 1u32, 1u32)
+    let txt = match v {
+        .Empty | .Missing => ""
+        .Number { v: x } => "${x}"
+        .Text { s } => s
+        .Bool { b } => if b { "TRUE" } else { "FALSE" }
+        .Error { e } => e.spelling()
+        .NotModeled { nm } => "NOT_MODELED:${nm.feature}"
+        .Array { arr } => "ARRAY:${arr.rows}x${arr.cols}"
+        .Ref { .. } => "#REF!"
+    }
+    let tb: [u8] = txt
+    out_len = tb.len
+    if tb.len > out_buf.len { return -2i32 }
+    for i in 0u64..tb.len { out_buf[i] = tb[i] }
+    0i32
+}

@@ -1,0 +1,15 @@
+/// `dna_onecalc`: Level-0 Formula Explorer standalone application.
+/// Enforces DNA Calc's dependency ceiling: STRICTLY NO `calc_engine` or `calc_host` dependency.
+Package {
+    name: "dna_onecalc"
+    src: "."
+    entry: "dna_onecalc.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_func" }
+        Dep { name: "calc_fml" }
+        Dep { name: "calc_doc" }
+    ]
+}

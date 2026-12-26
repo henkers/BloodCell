@@ -1,0 +1,17 @@
+namespace dna_calc_desktop
+
+fn detect_os() -> calc_skin.PlatformOs {
+    match std.os.target_os() {
+        1u8 => .Windows
+        2u8 => .MacOs
+        _ => .Linux
+    }
+}
+
+pub fn main() -> u8 {
+    let os = detect_os()
+    let init = calc_ui.AppState.new(os)
+    provide { ui.WindowHost } {
+        ui.run("DNA Calc (BloodCell)", 1280.0, 800.0, init, calc_ui.app_draw, calc_ui.app_on)
+    }
+}
