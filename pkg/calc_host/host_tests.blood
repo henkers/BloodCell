@@ -70,3 +70,23 @@ test "svg and pdf exporters produce valid headers" {
     let pdf_head = (try std.text.from_utf8_slice(pdf.view_of()[0u64..8u64])).ok() ?? ""
     assert pdf_head == "%PDF-1.4"
 }
+
+test "a hidden row counts as filtered only under an active filter" {
+    let sh = calc_doc.SheetDoc.new("S", 1u32)
+    for r in 1u32..11u32 {
+        sh.cells.push(calc_doc.CellDoc { row: r, col: 1u32, value: calc_value.val_num(r.to_f64()), formula: "", num_fmt: "General", style_idx: 0u32, origin: .Entered })
+    }
+    for (c, f) in [(1u32, "SUBTOTAL(9,A1:A10)"), (2u32, "SUBTOTAL(109,A1:A10)")] {
+        sh.cells.push(calc_doc.CellDoc { row: 12u32, col: c, value: .Empty, formula: f.clone(), num_fmt: "General", style_idx: 0u32, origin: .Entered })
+    }
+    // Row 1 is a filter's header, which a filter never hides.
+    sh.hidden_rows = [1u32, 3u32, 7u32, 9u32]
+    sh.active_filters = [(1u32, 4u32), (5u32, 7u32)]
+    let doc = calc_doc.WorkbookDoc.new()
+    doc.sheets = [sh]
+    let book = build_workbook_state(1u64, "rows.xlsx", "rows.xlsx", move doc, .Off, .None)
+    assert book.eng.host.filtered_rows.len() == 2u64 && book.eng.host.hidden_rows.len() == 2u64
+    calculate(mut book, true)
+    assert book.eng.get_value(0u32, 12u32, 1u32) is .Number { v } && v == 45.0
+    assert book.eng.get_value(0u32, 12u32, 2u32) is .Number { v } && v == 35.0
+}

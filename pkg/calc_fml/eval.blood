@@ -830,16 +830,7 @@ fn eval_call(mut h: EvalHost, ast: calc_syntax.FormulaAst, name: str, args: [u32
             let dc = match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[2u64], mut ctx))) { .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } } }
             let ht = if args.len >= 4u64 { match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[3u64], mut ctx))) { .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } } } } else { a.rows().to_i64() }
             let wd = if args.len == 5u64 { match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[4u64], mut ctx))) { .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } } } } else { a.cols().to_i64() }
-            let nr = a.top().to_i64() + dr
-            let nc = a.left().to_i64() + dc
-            if nr < 1i64 || nc < 1i64 || ht < 1i64 || wd < 1i64 { return .Cell { v: .Error { e: .Ref } } }
-            let br = nr + ht - 1i64
-            let bc = nc + wd - 1i64
-            if br > calc_value.MAX_ROWS.to_i64() || bc > calc_value.MAX_COLUMNS.to_i64() { return .Cell { v: .Error { e: .Ref } } }
-            match try calc_value.GridArea.from_bounds(a.sheet(), nr.to_u32(), nc.to_u32(), br.to_u32(), bc.to_u32()) {
-                .Ok(na) => .Cell { v: .Ref { r: calc_value.CalcRef.single(na) } }
-                .Err(_) => .Cell { v: .Error { e: .Ref } }
-            }
+            .Cell { v: offset_ref(a, dr, dc, ht, wd) }
         }
         "INDIRECT" => {
             h.env.volatile_hit = true
@@ -858,6 +849,7 @@ fn eval_call(mut h: EvalHost, ast: calc_syntax.FormulaAst, name: str, args: [u32
                 }
             }
         }
+        "SUBTOTAL" | "AGGREGATE" => .Cell { v: eval_total(mut h, ast, u, args, mut ctx) }
         // Database functions (D*)
         "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DMAX" | "DMIN" | "DGET" | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => {
             if args.len != 3u64 { return .Cell { v: .Error { e: .Value } } }
@@ -884,12 +876,250 @@ fn eval_call(mut h: EvalHost, ast: calc_syntax.FormulaAst, name: str, args: [u32
     }
 }
 
+/// What SUBTOTAL or AGGREGATE leaves out of the cells it reads.
+struct TotalRule {
+    nested: bool
+    hidden: bool
+    filtered: bool
+    errors: bool
+}
+
+/// Whether a formula calls SUBTOTAL or AGGREGATE. Such a cell is left out of other totals, and its
+/// own result depends on row visibility and on which cells hold formulas, not only on values.
+pub fn calls_total(ast: calc_syntax.FormulaAst) -> bool {
+    for n in ast.nodes {
+        if n.kind is .Call { name, .. } {
+            if calc_value.ascii_eq_ci(name, "SUBTOTAL") || calc_value.ascii_eq_ci(name, "AGGREGATE") { return true }
+        }
+    }
+    false
+}
+
+/// Adds the non-blank cells of `r` that `rule` keeps to `held`.
+fn hold_cells(mut h: EvalHost, r: calc_value.CalcRef, rule: TotalRule, mut held: Vec<calc_value.CellValue>) -> Result<(), calc_value.ExcelError> {
+    for a in r.areas {
+        h.record_read(a)
+        let used = h.clip_to_used(a) ?? { continue }
+        if held.len() + used.cell_count() > calc_value.GENERATED_CELL_LIMIT { return .Err(.Calc) }
+        let sh = used.sheet().id
+        for row in used.top()..(used.bottom() + 1u32) {
+            let rk = pack_cell_key(sh, row, 1u32)
+            if rule.hidden && h.hidden_rows.contains(rk) { continue }
+            if rule.filtered && h.filtered_rows.contains(rk) { continue }
+            for col in used.left()..(used.right() + 1u32) {
+                let v = h.get_cell(sh, row, col)
+                if v is .Empty { continue }
+                if rule.errors && v is .Error { .. } { continue }
+                if rule.nested && h.formulas.get_cloned(pack_cell_key(sh, row, col)) is .Some(text) {
+                    // The text test avoids parsing every formula in the range.
+                    let up = calc_value.ascii_upper(text)
+                    if up.contains("SUBTOTAL") || up.contains("AGGREGATE") {
+                        if calls_total(calc_syntax.parse_formula(text)) { continue }
+                    }
+                }
+                held.push(v)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// The cell a reference gives where one value is wanted: its only cell, or the one in the formula's
+/// row or column.
+fn intersect_one(mut h: EvalHost, r: calc_value.CalcRef) -> calc_value.CellValue {
+    if r.areas.len() != 1u64 { return .Error { e: .Value } }
+    let a = r.areas[0u64]
+    let row = if a.rows() == 1u32 { a.top() } else { h.anchor.row() }
+    let col = if a.cols() == 1u32 { a.left() } else { h.anchor.col() }
+    if (a.rows() > 1u32 && a.cols() > 1u32) || row < a.top() || row > a.bottom() || col < a.left() || col > a.right() {
+        return .Error { e: .Value }
+    }
+    h.record_read(a)
+    let v = h.get_cell(a.sheet().id, row, col)
+    if v is .Error { .. } { .Error { e: .Value } } else { v }
+}
+
+/// The area `dr` rows and `dc` columns from `a`, `ht` by `wd` cells, or #REF! when it leaves the sheet.
+fn offset_ref(a: calc_value.GridArea, dr: i64, dc: i64, ht: i64, wd: i64) -> calc_value.CellValue {
+    let nr = a.top().to_i64() + dr
+    let nc = a.left().to_i64() + dc
+    if nr < 1i64 || nc < 1i64 || ht < 1i64 || wd < 1i64 { return .Error { e: .Ref } }
+    let br = nr + ht - 1i64
+    let bc = nc + wd - 1i64
+    if br > calc_value.MAX_ROWS.to_i64() || bc > calc_value.MAX_COLUMNS.to_i64() { return .Error { e: .Ref } }
+    match try calc_value.GridArea.from_bounds(a.sheet(), nr.to_u32(), nc.to_u32(), br.to_u32(), bc.to_u32()) {
+        .Ok(na) => .Ref { r: calc_value.CalcRef.single(na) }
+        .Err(_) => .Error { e: .Ref }
+    }
+}
+
+/// The element of a one-row, one-column or full-size argument that belongs to result cell (r, c).
+fn broadcast_at(v: calc_value.CellValue, r: u32, c: u32) -> calc_value.CellValue {
+    if !(v is .Array { .. }) { return v.clone() }
+    let (rows, cols) = calc_func.matrix_dims(v)
+    calc_func.matrix_get(v, if rows == 1u32 { 0u32 } else { r }, if cols == 1u32 { 0u32 } else { c })
+}
+
+/// OFFSET or INDIRECT with array arguments gives one reference per element, as in
+/// `SUBTOTAL(109,OFFSET(A2,ROW(A2:A9)-ROW(A2),0))`, which totals each row on its own. The result is
+/// an array of references, or `.None` for any other call.
+fn eval_ref_array(mut h: EvalHost, ast: calc_syntax.FormulaAst, node: u32, mut ctx: EvalCtx) -> Option<calc_value.CellValue> {
+    let .Call { name, args } = ast.nodes[node.to_u64()].kind else { return .None }
+    let is_offset = calc_value.ascii_eq_ci(name, "OFFSET")
+    if is_offset {
+        if args.len() < 3u64 || args.len() > 5u64 { return .None }
+    } else if !calc_value.ascii_eq_ci(name, "INDIRECT") || args.len() != 1u64 { return .None }
+    let given: Vec<calc_value.CellValue> = []
+    let rows: u32 = 1u32
+    let cols: u32 = 1u32
+    let first = if is_offset { 1u64 } else { 0u64 }
+    for i in first..args.len() {
+        let v = materialize_for_cell(mut h, eval_node(mut h, ast, args[i], mut ctx))
+        let (r, c) = calc_func.matrix_dims(v)
+        if r > rows { rows = r }
+        if c > cols { cols = c }
+        given.push(v)
+    }
+    if rows == 1u32 && cols == 1u32 { return .None }
+    let base: Option<calc_value.GridArea> = .None
+    if is_offset {
+        if eval_node(mut h, ast, args[0u64], mut ctx) is .Cell { v: .Ref { r } } { base = r.first_area() }
+        if base is .None { return .None }
+    }
+    h.env.volatile_hit = true
+    let cells: Vec<calc_value.CellValue> = []
+    for r in 0u32..rows {
+        for c in 0u32..cols {
+            if base is .Some(a) {
+                // Rows, columns, height and width, the last two defaulting to the base's size.
+                let n: [i64; 4] = [0i64, 0i64, a.rows().to_i64(), a.cols().to_i64()]
+                let bad: Option<calc_value.ExcelError> = .None
+                for i in 0u64..given.len() {
+                    match calc_func.to_int(broadcast_at(given[i], r, c)) {
+                        .Ok(x) => n[i] = x
+                        .Err(e) => { bad = .Some(e); break }
+                    }
+                }
+                cells.push(if bad is .Some(e) { .Error { e } } else { offset_ref(a, n[0u64], n[1u64], n[2u64], n[3u64]) })
+            } else {
+                cells.push(match calc_func.to_text(broadcast_at(given[0u64], r, c)) {
+                    .Err(e) => .Error { e }
+                    .Ok(txt) => if parse_address(mut h, txt, false) is .Some(a) { .Ref { r: calc_value.CalcRef.single(a) } } else { .Error { e: .Ref } }
+                })
+            }
+        }
+    }
+    .Some(calc_func.make_array(rows, cols, move cells))
+}
+
+/// SUBTOTAL and AGGREGATE: evaluates the arguments once, then gives one total per element where the
+/// function number, the options, the references or the rank is an array.
+fn eval_total(mut h: EvalHost, ast: calc_syntax.FormulaAst, u: str, args: [u32], mut ctx: EvalCtx) -> calc_value.CellValue {
+    let is_sub = u == "SUBTOTAL"
+    let from = if is_sub { 1u64 } else { 2u64 }
+    if args.len <= from { return .Error { e: .Value } }
+    let vals: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(args.len)
+    // Whether each argument is one value per result cell; any other array is data.
+    let per_cell: Vec<bool> = Vec.with_capacity<bool>(args.len)
+    for i in 0u64..from {
+        vals.push(materialize_for_cell(mut h, eval_node(mut h, ast, args[i], mut ctx)))
+        per_cell.push(true)
+    }
+    // Functions 14 to 19 take an array and a rank.
+    let ranked = !is_sub && args.len == 4u64 && calc_func.to_int(broadcast_at(vals[0u64], 0u32, 0u32)) is .Ok(f) && f >= 14i64
+    for i in from..args.len {
+        if ranked && i == 3u64 {
+            vals.push(match eval_node(mut h, ast, args[i], mut ctx) {
+                .Cell { v: .Ref { r } } => intersect_one(mut h, r)
+                other => materialize_for_cell(mut h, other)
+            })
+            per_cell.push(true)
+        } else if eval_ref_array(mut h, ast, args[i], mut ctx) is .Some(refs) {
+            vals.push(refs)
+            per_cell.push(true)
+        } else {
+            vals.push(match eval_node(mut h, ast, args[i], mut ctx) { .Cell { v } => v.clone(), .Lambda { .. } => .Error { e: .Value } })
+            per_cell.push(false)
+        }
+    }
+    let rows: u32 = 1u32
+    let cols: u32 = 1u32
+    for i in 0u64..vals.len() {
+        if !per_cell[i] { continue }
+        let (r, c) = calc_func.matrix_dims(vals[i])
+        if r > rows { rows = r }
+        if c > cols { cols = c }
+    }
+    if rows == 1u32 && cols == 1u32 { return total_one(mut h, is_sub, vals.view_of()) }
+    let cells: Vec<calc_value.CellValue> = []
+    for r in 0u32..rows {
+        for c in 0u32..cols {
+            let one: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(vals.len())
+            for i in 0u64..vals.len() { one.push(if per_cell[i] { broadcast_at(vals[i], r, c) } else { vals[i].clone() }) }
+            cells.push(total_one(mut h, is_sub, one.view_of()))
+        }
+    }
+    calc_func.make_array(rows, cols, move cells)
+}
+
+/// One SUBTOTAL or AGGREGATE answer from evaluated arguments, whose references are not yet read.
+fn total_one(mut h: EvalHost, is_sub: bool, vals: [calc_value.CellValue]) -> calc_value.CellValue {
+    let function = match calc_func.to_int(vals[0u64]) { .Ok(v) => v, .Err(e) => return .Error { e } }
+    let rule = TotalRule { nested: true, hidden: false, filtered: true, errors: false }
+    if is_sub {
+        if function >= 101i64 && function <= 111i64 { function -= 100i64; rule.hidden = true }
+        else if function < 1i64 || function > 11i64 { return .Error { e: .Value } }
+    } else {
+        let options = match calc_func.to_int(vals[1u64]) { .Ok(v) => v, .Err(e) => return .Error { e } }
+        if options < 0i64 || options > 7i64 || function < 1i64 || function > 19i64 { return .Error { e: .Value } }
+        rule.nested = options <= 3i64
+        rule.hidden = (options % 2i64) == 1i64
+        rule.filtered = rule.hidden
+        rule.errors = options == 2i64 || options == 3i64 || options >= 6i64
+    }
+    let held: Vec<calc_value.CellValue> = []
+    if function <= 13i64 {
+        // These functions read references only. The first error given directly is the answer, then
+        // any other direct value is #VALUE!, and only then are the cells read.
+        let direct = false
+        for v in vals[(if is_sub { 1u64 } else { 2u64 })..vals.len] {
+            match v {
+                .Ref { .. } => {}
+                .Error { e } => return .Error { e }
+                .NotModeled { nm } => return .NotModeled { nm: nm.clone() }
+                _ => direct = true
+            }
+        }
+        if direct { return .Error { e: .Value } }
+        for v in vals {
+            if v is .Ref { r } { if hold_cells(mut h, r, rule, mut held) is .Err(e) { return .Error { e } } }
+        }
+        return calc_func.aggregate_values(function, move held, 0.0, mut h.env)
+    }
+    if vals.len != 4u64 { return .Error { e: .Value } }
+    match vals[2u64] {
+        .Ref { r } => if hold_cells(mut h, r, rule, mut held) is .Err(e) { return .Error { e } }
+        .Error { e } => return .Error { e }
+        .NotModeled { nm } => return .NotModeled { nm: nm.clone() }
+        .Missing => return .Error { e: .Value }
+        _ => {
+            for x in calc_func.flatten_values(vals[2u64]) {
+                if !(rule.errors && x is .Error { .. }) { held.push(x.clone()) }
+            }
+        }
+    }
+    match calc_func.to_num(vals[3u64]) {
+        .Ok(k) => calc_func.aggregate_values(function, move held, k, mut h.env)
+        .Err(e) => .Error { e }
+    }
+}
+
 fn is_special_form(u: str) -> bool {
     match u {
         "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "LET" | "LAMBDA" |
         "MAKEARRAY" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" |
         "ROW" | "COLUMN" | "ISREF" | "AREAS" | "SHEET" | "SHEETS" | "FORMULATEXT" |
-        "OFFSET" | "INDIRECT" | "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" |
+        "OFFSET" | "INDIRECT" | "SUBTOTAL" | "AGGREGATE" | "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" |
         "DMAX" | "DMIN" | "DGET" | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => true
         _ => false
     }

@@ -59,7 +59,7 @@ pub fn implemented_functions() -> Vec<str> {
         "TRUE", "FALSE", "NA", "NOT", "AND", "OR", "XOR", "IF", "IFERROR", "IFNA", "CHOOSE",
         "ISBLANK", "ISERROR", "ISERR", "ISNA", "ISLOGICAL", "ISNUMBER", "ISTEXT", "ISNONTEXT",
         "ISOMITTED", "ISEVEN", "ISODD", "TYPE", "ERROR.TYPE", "N", "T", "VALUE",
-        "ROWS", "COLUMNS", "ADDRESS", "INDEX", "MATCH", "XMATCH", "VLOOKUP", "HLOOKUP",
+        "ROWS", "COLUMNS", "ADDRESS", "INDEX", "MATCH", "XMATCH", "LOOKUP", "VLOOKUP", "HLOOKUP",
         "XLOOKUP", "SORT", "UNIQUE", "FILTER", "TAKE", "DROP", "TOCOL", "TOROW", "HSTACK", "VSTACK",
         // Text, Regex, XML
         "LEN", "LEFT", "RIGHT", "MID", "FIND", "SEARCH", "LOWER", "UPPER", "PROPER",
@@ -73,7 +73,7 @@ pub fn implemented_functions() -> Vec<str> {
         "YEARFRAC", "PMT", "FV", "PV", "NPER", "RATE", "NPV", "IRR", "XNPV", "XIRR",
         "SLN", "SYD", "EFFECT", "NOMINAL",
         // Statistical & Engineering
-        "COUNT", "COUNTA", "COUNTBLANK", "COUNTIF", "COUNTIFS", "AVERAGE", "AVERAGEA", "AVERAGEIF",
+        "COUNT", "COUNTA", "COUNTBLANK", "COUNTIF", "COUNTIFS", "AVERAGE", "AVERAGEA", "AVERAGEIF", "AVERAGEIFS", "MAXIFS", "MINIFS", "SUBTOTAL", "AGGREGATE",
         "MAX", "MAXA", "MIN", "MINA", "MEDIAN", "LARGE", "SMALL", "PERCENTILE", "PERCENTILE.INC",
         "QUARTILE", "QUARTILE.INC", "VAR", "VAR.S", "VARP", "VAR.P", "VARA", "VARPA",
         "STDEV", "STDEV.S", "STDEVP", "STDEV.P", "STDEVA", "STDEVPA", "GEOMEAN", "HARMEAN",

@@ -184,6 +184,16 @@ fn build_workbook_state(id: u64, name: str, path: str, move doc: calc_doc.Workbo
     eng.host.sheets.clear()
     for si in 0u64..doc.sheets.len() {
         let sh_id = eng.ensure_sheet(doc.sheets[si].name.clone())
+        // The file marks filtered and hand-hidden rows alike; a hidden row below the header of an
+        // active filter is taken as filtered.
+        for row in doc.sheets[si].hidden_rows {
+            let filtered = false
+            for (top, bottom) in doc.sheets[si].active_filters {
+                if row > top && row <= bottom { filtered = true; break }
+            }
+            let rk = calc_fml.pack_cell_key(sh_id, row, 1u32)
+            if filtered { eng.host.filtered_rows.insert(rk) } else { eng.host.hidden_rows.insert(rk) }
+        }
         for cell in doc.sheets[si].cells {
             let key = calc_fml.pack_cell_key(sh_id, cell.row, cell.col)
             if !cell.num_fmt.is_empty() && cell.num_fmt != "General" {

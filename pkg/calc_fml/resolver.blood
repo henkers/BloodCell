@@ -57,6 +57,9 @@ pub struct EvalHost {
     pub bounds: Vec<SheetBounds>
     pub names: Map<str, str>
     pub spill_areas: Map<u64, calc_value.GridArea>
+    /// Rows hidden by hand and rows hidden by a filter, as the packed key of their first cell.
+    pub hidden_rows: Set<u64>
+    pub filtered_rows: Set<u64>
     pub anchor: calc_value.CellKey
     pub env: calc_func.FuncEnv
     pub reads: Vec<calc_value.GridArea>
@@ -78,6 +81,8 @@ pub fn EvalHost.new() -> EvalHost {
         bounds,
         names: Map.new<str, str>(),
         spill_areas: Map.new<u64, calc_value.GridArea>(),
+        hidden_rows: Set.new<u64>(),
+        filtered_rows: Set.new<u64>(),
         anchor,
         env: calc_func.FuncEnv.default(),
         reads: [],

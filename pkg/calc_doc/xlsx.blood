@@ -323,6 +323,8 @@ fn parse_sheet_xml(
                             let rn = std.num.parse_u32(attr_str(token, buf, "r")) catch { _ => 0u32 }
                             let ht = std.num.parse_f64(attr_str(token, buf, "ht")) catch { _ => 0.0 }
                             if rn > 0u32 && ht > 0.0 { sh.row_heights.insert(rn, ht) }
+                            let hid = attr_str(token, buf, "hidden")
+                            if rn > 0u32 && (hid == "1" || hid == "true") { sh.hidden_rows.push(rn) }
                         }
                     }
                     .Text => {
@@ -501,6 +503,21 @@ pub fn read_xlsx(data: [u8], budgets: calc_security.LoadBudgets) -> Result<Workb
         let (sname, sid, spath) = entry
         if opt_bytes(archive, spath, opts) is .Some(sb) {
             let sh = parse_sheet_xml(sb.view_of(), sname, sid, shared.view_of(), custom_fmts, xf_fmts.view_of(), budgets)?
+            if sh.hidden_rows.len() > 0u64 {
+                sh.active_filters = parse_active_filters(sb.view_of())
+                let (dir, file) = split_part(spath)
+                if opt_bytes(archive, "${dir}_rels/${file}.rels", opts) is .Some(rb) {
+                    let rels = parse_rels(rb.view_of())
+                    for id in rels.keys() {
+                        let target = rels.get_cloned(id) ?? ""
+                        if !target.contains("tables/") { continue }
+                        let (_, table) = split_part(target)
+                        if opt_bytes(archive, "xl/tables/${table}", opts) is .Some(tb) {
+                            for f in parse_active_filters(tb.view_of()) { sh.active_filters.push(f) }
+                        }
+                    }
+                }
+            }
             doc.sheets.push(sh)
         }
     }
@@ -517,6 +534,44 @@ pub fn read_xlsx(data: [u8], budgets: calc_security.LoadBudgets) -> Result<Workb
         }
     }
     .Ok(doc)
+}
+
+/// The rows of each `autoFilter` in a sheet or table part that has criteria. A bare filter only shows
+/// buttons, and so does an empty `filterColumn`.
+fn parse_active_filters(xml_bytes: [u8]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let rows: Option<(u32, u32)> = .None
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    loop {
+        let step = (try sc.next()).ok() ?? { break }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                if token.kind is .StartTag {
+                    let buf = sc.buffer()
+                    let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                    if nm == "autoFilter" {
+                        rows = .None
+                        if parse_range_bounds(attr_str(token, buf, "ref")) is .Some((t, _, b, _)) { rows = .Some((t, b)) }
+                    } else if nm == "filterColumn" && rows is .Some(r) {
+                        out.push(r)
+                        rows = .None
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Splits a part path into its folder and file name.
+fn split_part(path: str) -> (str, str) {
+    let b: [u8] = path
+    let i = b.len
+    while i > 0u64 && b[i - 1u64] != 47u8 { i -= 1u64 }
+    (slice_bytes_str(b, 0u64, i), slice_bytes_str(b, i, b.len))
 }
 
 fn push_escaped_text(mut out: str, s: str) {

@@ -66,6 +66,9 @@ pub struct SheetDoc {
     pub tables: Vec<TableDoc>
     pub col_widths: Map<u32, f64>
     pub row_heights: Map<u32, f64>
+    pub hidden_rows: Vec<u32>
+    /// First and last row of each range, on the sheet or in a table, whose filter has criteria.
+    pub active_filters: Vec<(u32, u32)>
 }
 
 pub fn SheetDoc.new(name: str, sheet_id: u32) -> SheetDoc {
@@ -78,6 +81,8 @@ pub fn SheetDoc.new(name: str, sheet_id: u32) -> SheetDoc {
         tables: [],
         col_widths: Map.new<u32, f64>(),
         row_heights: Map.new<u32, f64>(),
+        hidden_rows: [],
+        active_filters: [],
     }
 }
 

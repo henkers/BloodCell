@@ -524,7 +524,8 @@ pub fn recalc_parallel(mut eng: WorkbookEngine) needs { std.tasks.Tasks } {
             let jobs: Vec<WaveJob> = Vec.with_capacity<WaveJob>(wave.len())
             let serial_keys: Vec<u64> = []
             for k in wave {
-                let uses_range = false
+                // A job carries precedent values only, not the formulas and hidden rows a total needs.
+                let uses_range = eng.asts.get_cloned(k) is .Some(ast) && calc_fml.calls_total(ast)
                 for rd in eng.range_deps { if rd.owner == k { uses_range = true; break } }
                 if uses_range {
                     serial_keys.push(k)

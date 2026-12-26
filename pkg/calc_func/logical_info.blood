@@ -104,6 +104,76 @@ fn match_value(lookup: calc_value.CellValue, arr: [calc_value.CellValue], match_
     best
 }
 
+/// Whether a sorted search compares `cell` with `key`: it passes over cells of another kind, errors
+/// and blanks included, and over text of more than 255 UTF-16 units.
+fn searchable(cell: calc_value.CellValue, key: calc_value.CellValue) -> bool {
+    match (cell, key) {
+        (.Number { .. }, .Number { .. }) => true
+        (.Bool { .. }, .Bool { .. }) => true
+        (.Text { s }, .Text { .. }) => calc_value.utf16_len(s) <= 255u64
+        _ => false
+    }
+}
+
+/// Excel's binary search for the last cell not above `key`. The order of probes is visible when the
+/// line is not sorted, as in `LOOKUP(2,1/(A1:A9<>""),A1:A9)`, which finds the last non-blank cell.
+fn bisect_line(line: [calc_value.CellValue], key: calc_value.CellValue) -> Option<u64> {
+    let lo: u64 = 0u64
+    let end = line.len // exclusive
+    let best: Option<u64> = .None
+    while lo < end {
+        let mid = (lo + end - 1u64) / 2u64
+        // The first comparable cell at or after the midpoint decides.
+        let at = mid
+        while at < end && !searchable(line[at], key) { at += 1u64 }
+        if at == end { end = mid; continue }
+        match calc_value.excel_compare(line[at], key) {
+            .Ok(.Equal) => {
+                // The last of the equal cells that follow without a gap.
+                while at + 1u64 < end && searchable(line[at + 1u64], key)
+                    && calc_value.excel_compare(line[at + 1u64], key) is .Ok(.Equal) { at += 1u64 }
+                return .Some(at)
+            }
+            .Ok(.Less) => { best = .Some(at); lo = at + 1u64 }
+            _ => end = at
+        }
+    }
+    best
+}
+
+/// LOOKUP's vector and array forms.
+fn eval_lookup(args: [calc_value.CellValue]) -> calc_value.CellValue {
+    if args.len < 2u64 || args.len > 3u64 { return .Error { e: .Value } }
+    let key = first_scalar(args[0u64])
+    match key {
+        .Error { e } => return .Error { e }
+        .Empty | .Missing => key = calc_value.val_num(0.0)
+        .Text { s } => if calc_value.utf16_len(s) > 255u64 { return .Error { e: .Value } }
+        _ => {}
+    }
+    for a in args[1u64..args.len] {
+        match a {
+            .Error { e } => return .Error { e }
+            .Empty | .Missing => return .Error { e: .Value }
+            _ => {}
+        }
+    }
+    // A table wider than it is tall is searched along its first row, any other down its first column.
+    let (rows, cols) = matrix_dims(args[1u64])
+    let wide = cols > rows
+    let n = if wide { cols } else { rows }
+    let line: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(n.to_u64())
+    for i in 0u32..n { line.push(if wide { matrix_get(args[1u64], 0u32, i) } else { matrix_get(args[1u64], i, 0u32) }) }
+    let at = match bisect_line(line.view_of(), key) { .Some(i) => i.to_u32(), .None => return .Error { e: .NA } }
+    if args.len == 2u64 {
+        return if wide { matrix_get(args[1u64], rows - 1u32, at) } else { matrix_get(args[1u64], at, cols - 1u32) }
+    }
+    let (rr, rc) = matrix_dims(args[2u64])
+    if rr != 1u32 && rc != 1u32 { return .Error { e: .NA } }
+    if at >= rr * rc { return .Error { e: .NA } }
+    if rr == 1u32 { matrix_get(args[2u64], 0u32, at) } else { matrix_get(args[2u64], at, 0u32) }
+}
+
 fn criteria_eq_lookup(cell: calc_value.CellValue, lookup: calc_value.CellValue) -> bool {
     match (cell, lookup) {
         (.Text { s: a }, .Text { s: b }) => {
@@ -301,6 +371,7 @@ pub fn eval_logical_info_lookup(name: str, args: [calc_value.CellValue]) -> Opti
                 .None => .Some(.Error { e: .NA })
             }
         }
+        "LOOKUP" => .Some(eval_lookup(args))
         "VLOOKUP" => {
             if args.len < 3u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
             let lookup = first_scalar(args[0u64])

@@ -166,6 +166,153 @@ fn convert_to_si(val: f64, unit: str) -> Option<(u8, f64)> {
     }
 }
 
+/// PERCENTILE.EXC over ascending numbers.
+fn percentile_exc(xs: [f64], k: f64) -> Result<f64, calc_value.ExcelError> {
+    let rank = calc_soft87.x87_mul(k, xs.len.to_f64() + 1.0)
+    if xs.len == 0u64 || !(rank >= 1.0 && rank <= xs.len.to_f64()) { return .Err(.Num) }
+    let lo = rank.floor()
+    let a = xs[lo.to_u64() - 1u64]
+    if rank == lo { return .Ok(a) }
+    let b = xs[lo.to_u64()]
+    if a == b { return .Ok(a) }
+    .Ok(calc_soft87.x87_add(a, calc_soft87.x87_mul(rank - lo, calc_soft87.x87_sub(b, a))))
+}
+
+/// The most frequent number, the first in reading order among equals; #N/A when none repeats.
+fn mode_single(xs: [f64]) -> Result<f64, calc_value.ExcelError> {
+    let counts = Map.new<u64, u64>()
+    let most: u64 = 1u64
+    for x in xs {
+        let bits = calc_value.normalize_zero(x).to_bits()
+        let n = (counts.get_cloned(bits) ?? 0u64) + 1u64
+        counts.insert(bits, n)
+        if n > most { most = n }
+    }
+    if most == 1u64 { return .Err(.NA) }
+    for x in xs {
+        if (counts.get_cloned(calc_value.normalize_zero(x).to_bits()) ?? 0u64) == most { return .Ok(x) }
+    }
+    .Err(.NA)
+}
+
+/// Function 1 to 19 in AGGREGATE's numbering (1 to 11 are SUBTOTAL's) over the values that are left
+/// once hidden rows, nested totals and skipped errors have been removed. `k` is for 14 to 19 only.
+pub fn aggregate_values(function: i64, move held: Vec<calc_value.CellValue>, k: f64, mut env: FuncEnv) -> calc_value.CellValue {
+    let n = held.len()
+    if function >= 14i64 || function == 13i64 {
+        // Any error comes before a k out of range.
+        let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+        for v in held {
+            match v {
+                .Number { v: x } => xs.push(x)
+                .Error { e } => return .Error { e }
+                _ => {}
+            }
+        }
+        if function == 13i64 {
+            return match mode_single(xs.view_of()) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } }
+        }
+        sort_f64(mut xs)
+        let len = xs.len().to_f64()
+        let quart = k.trunc()
+        let res: Result<f64, calc_value.ExcelError> = match function {
+            14i64 | 15i64 => {
+                if !(k >= 1.0 && k <= len) { .Err(.Num) }
+                else {
+                    // LARGE reverses its rank before truncating, so 1.5 is the second largest.
+                    let rank = if function == 14i64 { len + 1.0 - k } else { k }
+                    .Ok(xs[rank.trunc().to_u64() - 1u64])
+                }
+            }
+            16i64 => percentile_inc(xs.view_of(), k)
+            17i64 => if k < 0.0 || quart > 4.0 { .Err(.Num) } else { percentile_inc(xs.view_of(), quart / 4.0) }
+            18i64 => percentile_exc(xs.view_of(), k)
+            19i64 => if quart < 1.0 || quart > 3.0 { .Err(.Num) } else { percentile_exc(xs.view_of(), quart / 4.0) }
+            _ => .Err(.Value)
+        }
+        return match res { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } }
+    }
+    let name = match function {
+        1i64 => "AVERAGE"
+        2i64 => "COUNT"
+        3i64 => "COUNTA"
+        4i64 => "MAX"
+        5i64 => "MIN"
+        6i64 => "PRODUCT"
+        7i64 => "STDEV.S"
+        8i64 => "STDEV.P"
+        9i64 => "SUM"
+        10i64 => "VAR.S"
+        11i64 => "VAR.P"
+        12i64 => "MEDIAN"
+        _ => return .Error { e: .Value }
+    }
+    let arg = if n == 0u64 { calc_value.CellValue.Empty } else { make_array(n.to_u32(), 1u32, move held) }
+    call_function(name, [arg], mut env)
+}
+
+/// AVERAGEIFS, MAXIFS or MINIFS for one set of criteria.
+fn eval_target_ifs(name: str, target: [calc_value.CellValue], pairs: [CriteriaPair]) -> calc_value.CellValue {
+    let acc = 0.0
+    let n: u64 = 0u64
+    for i in 0u64..target.len {
+        if target[i] is .Empty | .Text { .. } | .Bool { .. } { continue }
+        if !all_criteria_match(pairs, i) { continue }
+        match target[i] {
+            .Number { v } => {
+                if n == 0u64 { acc = v }
+                else if name == "AVERAGEIFS" { acc = calc_soft87.x87_add(acc, v) }
+                else if name == "MAXIFS" { if v > acc { acc = v } }
+                else if v < acc { acc = v }
+                n += 1u64
+            }
+            other => return other.clone()
+        }
+    }
+    if name == "AVERAGEIFS" {
+        if n == 0u64 { return .Error { e: .Div0 } }
+        return calc_value.val_num(calc_soft87.x87_div(acc, n.to_f64()))
+    }
+    calc_value.val_num(acc)
+}
+
+/// Checks the arguments of AVERAGEIFS, MAXIFS and MINIFS and evaluates once per criteria element:
+/// a criterion that is an array or a range of several cells gives an array of answers.
+fn target_ifs(name: str, args: [calc_value.CellValue]) -> calc_value.CellValue {
+    if args.len < 3u64 || (args.len % 2u64) == 0u64 { return .Error { e: .Value } }
+    // Every range must have the target's shape, decided before any criterion is read.
+    let (tr, tc) = matrix_dims(args[0u64])
+    let rows: u32 = 1u32
+    let cols: u32 = 1u32
+    for p in 0u64..((args.len - 1u64) / 2u64) {
+        let (rr, rc) = matrix_dims(args[p * 2u64 + 1u64])
+        if rr != tr || rc != tc { return .Error { e: .Value } }
+        let (cr, cc) = matrix_dims(args[p * 2u64 + 2u64])
+        if cr > rows { rows = cr }
+        if cc > cols { cols = cc }
+    }
+    let total = match checked_array_cells(rows.to_u64(), cols.to_u64()) { .Ok(t) => t, .Err(e) => return .Error { e } }
+    let target = flatten_values(args[0u64])
+    let pairs = criteria_pairs(args[1u64..args.len])
+    let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(total)
+    for r in 0u32..rows {
+        for c in 0u32..cols {
+            let too_long = false
+            for p in 0u64..pairs.len() {
+                let given = args[p * 2u64 + 2u64]
+                let (cr, cc) = matrix_dims(given)
+                // A one-row or one-column criterion repeats; past a longer one's end it is #N/A.
+                let crit = matrix_get(given, if cr == 1u32 { 0u32 } else { r }, if cc == 1u32 { 0u32 } else { c })
+                if crit is .Text { s } { if calc_value.utf16_len(s) > 255u64 { too_long = true } }
+                // A blank criterion asks for the number 0.
+                pairs[p].crit = if crit is .Empty | .Missing { calc_value.val_num(0.0) } else { crit }
+            }
+            cells.push(if too_long { .Error { e: .Value } } else { eval_target_ifs(name, target.view_of(), pairs.view_of()) })
+        }
+    }
+    if total == 1u64 { cells[0u64].clone() } else { make_array(rows, cols, move cells) }
+}
+
 pub fn eval_stats_eng(name: str, args: [calc_value.CellValue], env: FuncEnv) -> Option<calc_value.CellValue> {
     match name {
         "COUNT" => {
@@ -237,6 +384,7 @@ pub fn eval_stats_eng(name: str, args: [calc_value.CellValue], env: FuncEnv) -> 
             }
             .Some(if cnt == 0u64 { .Error { e: .Div0 } } else { calc_value.val_num(sum / cnt.to_f64()) })
         }
+        "AVERAGEIFS" | "MAXIFS" | "MINIFS" => .Some(target_ifs(name, args))
         "MAX" | "MAXA" => {
             match collect_numbers(args, name == "MAXA") {
                 .Err(e) => .Some(.Error { e })

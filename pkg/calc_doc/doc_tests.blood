@@ -123,3 +123,35 @@ test "real dnacalc fixtures load" {
         assert ldoc.sheets.len() >= 1u64
     }
 }
+
+fn zip_part(mut arch: zip.Archive, path: str, text: str) -> bool {
+    (try arch.put(path, text, .Deflated)).is_ok()
+}
+
+test "hidden rows and active sheet and table filters are read" {
+    let arch = zip.Archive.new()
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let main_ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
+    let rels_open = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    assert zip_part(mut arch, "[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>")
+    assert zip_part(mut arch, "_rels/.rels", "${rels_open}<Relationship Id=\"rId1\" Type=\"${rel}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")
+    assert zip_part(mut arch, "xl/workbook.xml", "<workbook ${main_ns} xmlns:r=\"${rel}\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")
+    assert zip_part(mut arch, "xl/_rels/workbook.xml.rels", "${rels_open}<Relationship Id=\"rId1\" Type=\"${rel}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>")
+    // A2:A4 is under an active sheet filter, A6:A7 under a table's, A9:A10 under a filter that has
+    // buttons only.
+    let rows = ""
+    for r in 1u32..11u32 {
+        let hidden = if r == 3u32 || r == 7u32 || r == 9u32 { " hidden=\"1\"" } else { "" }
+        rows.push("<row r=\"${r}\"${hidden}><c r=\"A${r}\"><v>${r}</v></c></row>")
+    }
+    assert zip_part(mut arch, "xl/worksheets/sheet1.xml", "<worksheet ${main_ns}><sheetData>${rows}</sheetData><autoFilter ref=\"A1:A4\"><filterColumn colId=\"0\"><filters><filter val=\"2\"/></filters></filterColumn></autoFilter></worksheet>")
+    assert zip_part(mut arch, "xl/worksheets/_rels/sheet1.xml.rels", "${rels_open}<Relationship Id=\"rId1\" Type=\"${rel}/table\" Target=\"../tables/table1.xml\"/><Relationship Id=\"rId2\" Type=\"${rel}/table\" Target=\"/xl/tables/table2.xml\"/></Relationships>")
+    assert zip_part(mut arch, "xl/tables/table1.xml", "<table ${main_ns} ref=\"A5:A7\"><autoFilter ref=\"A5:A7\"><filterColumn colId=\"0\"><top10 val=\"1\"/></filterColumn></autoFilter></table>")
+    assert zip_part(mut arch, "xl/tables/table2.xml", "<table ${main_ns} ref=\"A8:A10\"><autoFilter ref=\"A8:A10\"/></table>")
+    let bytes = zip.Archive.to_bytes(arch)
+    let doc = read_xlsx(bytes.view_of(), calc_security.LoadBudgets.default()).ok() ?? { assert false; return }
+    let sh = doc.sheets[0u64]
+    assert sh.hidden_rows.len() == 3u64 && sh.hidden_rows[0u64] == 3u32 && sh.hidden_rows[2u64] == 9u32
+    assert sh.active_filters.len() == 2u64
+    assert sh.active_filters[0u64] == (1u32, 4u32) && sh.active_filters[1u64] == (5u32, 7u32)
+}
