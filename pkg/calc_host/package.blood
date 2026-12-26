@@ -1,0 +1,19 @@
+/// `calc_host`: Pure-Blood multi-workbook host session, provenance tracking,
+/// undo/redo, Excel Object Model (`Application`, `Workbooks`, `Workbook`, `Worksheets`,
+/// `Worksheet`, `Range`, `Names`, `Tables`, `Shapes`, `Charts`, `Font`, `Interior`),
+/// and deterministic SVG 1.1 / PDF 1.4 grid exporters.
+Package {
+    name: "calc_host"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_func" }
+        Dep { name: "calc_fml" }
+        Dep { name: "calc_engine" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_doc" }
+    ]
+}

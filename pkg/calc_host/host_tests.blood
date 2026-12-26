@@ -1,0 +1,72 @@
+namespace calc_host
+
+test "session enter, calculate, provenance, undo/redo, and save roundtrip" {
+    let sess = HostSession.new()
+    assert allow_macros(mut sess, 1u32) is .Ok(true)
+    let id = book_new(mut sess)
+    assert allow_macros(mut sess, 0u32) is .Err(.AlreadyInitialized)
+
+    let book = sess.books.get_cloned(id) ?? { assert false; return }
+    assert enter_cell(mut book, "A1", "10") is .Ok(true)
+    assert enter_cell(mut book, "A2", "=A1*5") is .Ok(true)
+    let before = get_cells(mut book, "A2").ok() ?? { assert false; return }
+    assert before.3 is .OutOfDate
+
+    calculate(mut book, false)
+    let after = get_cells(mut book, "A2").ok() ?? { assert false; return }
+    assert after.3 is .Calculated
+    if after.0[0u64] is .Number { v } { assert v == 50.0 } else { assert false }
+
+    assert undo_last(mut book)
+    assert book.eng.get_formula(0u32, 2u32, 1u32) is .None
+    assert redo_last(mut book)
+    calculate(mut book, false)
+
+    let saved = book_save_bytes(mut book).ok() ?? { assert false; return }
+    let id2 = book_open_bytes(mut sess, "saved.xlsx", saved.view_of(), .None).ok() ?? { assert false; return }
+    let book2 = sess.books.get_cloned(id2) ?? { assert false; return }
+    let loaded = get_cells(mut book2, "A2").ok() ?? { assert false; return }
+    assert loaded.3 is .FromFile
+    if loaded.0[0u64] is .Number { v } { assert v == 50.0 } else { assert false }
+}
+
+test "excel object model navigation, mutation, and release" {
+    let sess = HostSession.new()
+    let id = book_new(mut sess)
+    let book = sess.books.get_cloned(id) ?? { assert false; return }
+    assert om_class(book, 0u64) is .Ok("Application")
+
+    let ws_res = om_member(mut book, 0u64, "ActiveSheet", OM_GET, []).ok() ?? { assert false; return }
+    let ws_h = if ws_res is .Obj { handle, .. } { handle } else { assert false; return }
+    assert om_class(book, ws_h) is .Ok("Worksheet")
+
+    let rg_res = om_member(mut book, ws_h, "Range", OM_GET, [calc_value.val_text("B2")]).ok() ?? { assert false; return }
+    let rg_h = if rg_res is .Obj { handle, .. } { handle } else { assert false; return }
+    assert om_class(book, rg_h) is .Ok("Range")
+
+    let _ = om_member(mut book, rg_h, "Formula", OM_PUT, [calc_value.val_text("=7*6")]).ok() ?? { assert false; return }
+    let _ = om_member(mut book, 0u64, "Calculate", OM_CALL, []).ok() ?? { assert false; return }
+    let val_res = om_member(mut book, rg_h, "Value", OM_GET, []).ok() ?? { assert false; return }
+    if val_res is .Val { value: .Number { v } } { assert v == 42.0 } else { assert false }
+
+    let font_res = om_member(mut book, rg_h, "Font", OM_GET, []).ok() ?? { assert false; return }
+    let font_h = if font_res is .Obj { handle, .. } { handle } else { assert false; return }
+    let _ = om_member(mut book, font_h, "Bold", OM_PUT, [calc_value.val_bool(true)]).ok() ?? { assert false; return }
+    assert om_release(mut book, font_h)
+    assert om_class(book, font_h) is .Err(.InvalidObject)
+}
+
+test "svg and pdf exporters produce valid headers" {
+    let sess = HostSession.new()
+    let id = book_new(mut sess)
+    let book = sess.books.get_cloned(id) ?? { assert false; return }
+    let _ = enter_cell(mut book, "A1", "Revenue")
+    let _ = enter_cell(mut book, "B1", "1234.5")
+    let svg = export_sheet_svg(book, 0u32, 5u32, 4u32)
+    assert svg.starts_with("<svg ")
+    assert svg.contains("Revenue")
+    assert svg.contains("1234.5")
+    let pdf = export_sheet_pdf(book, 0u32, 5u32, 4u32)
+    let pdf_head = (try std.text.from_utf8_slice(pdf.view_of()[0u64..8u64])).ok() ?? ""
+    assert pdf_head == "%PDF-1.4"
+}

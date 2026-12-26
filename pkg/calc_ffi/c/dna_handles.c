@@ -3,8 +3,9 @@
  * callback frames. All formula parsing, Excel functions, dynamic arrays, Explorer steps,
  * completions, call tips, syntax highlighting, and number formatting execute in pure Blood.
  */
-#include "dnacalc_formulas.h"
+#include "dnacalc.h"
 
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,16 @@ extern int32_t bc_ffi_editor_op(
     uint32_t op, /* 0=functions, 1=complete, 2=call_at, 3=highlight, 4=parameters */
     const uint8_t *text_utf8, size_t text_len,
     uint32_t caret,
+    uint8_t *out_wire, size_t out_cap, size_t *out_len);
+
+extern int32_t bc_ffi_host_book_op(
+    uint32_t op, uint32_t date_1904, uint32_t macro_level,
+    const uint8_t *book_in, size_t book_in_len,
+    const uint8_t *addr_utf8, size_t addr_len,
+    const uint8_t *text_utf8, size_t text_len,
+    const uint8_t *args_wire, size_t args_len,
+    const uint8_t *raw_bytes, size_t raw_len,
+    uint64_t param_u64, uint32_t param_u32a, uint32_t param_u32b,
     uint8_t *out_wire, size_t out_cap, size_t *out_len);
 
 uint64_t bc_abi_thread_id(void) { return bc_current_thread_id(); }
@@ -224,17 +235,30 @@ typedef struct bc_name_entry {
     size_t text_len;
 } bc_name_entry;
 
+struct dna_workbook {
+    struct dna_engine *engine;
+    bc_buf state;
+    bc_buf last_saved;
+    int closed;
+};
+
 struct dna_engine {
     uint64_t owner_thread;
     uint32_t date_1904;
     double now;
     uint64_t seed;
     uint32_t processor;
+    uint32_t macro_level;
+    int has_opened_book;
+    dna_reader reader;
+    void *reader_user;
     dna_char *last_error;
     bc_udf *udfs;
     size_t udf_count;
     struct dna_formula **formulas;
     size_t formula_count;
+    struct dna_workbook **books;
+    size_t book_count;
 };
 
 struct dna_formula {
@@ -380,6 +404,18 @@ static int decode_value(const uint8_t *buf, size_t len, size_t *pos, dna_value *
             free(s);
             return 2; /* signal NOT_MODELLED */
         }
+        case 8: {
+            if (*pos + 8 > len) return 0;
+            uint64_t h = 0; memcpy(&h, buf + *pos, 8); *pos += 8;
+            out->kind = DNA_OBJECT; out->as.object = h; return 1;
+        }
+        case 9: {
+            if (*pos + 2 > len) return 0;
+            uint16_t st = 0; memcpy(&st, buf + *pos, 2); *pos += 2;
+            int inner_rc = decode_value(buf, len, pos, out);
+            out->state = st;
+            return inner_rc;
+        }
         default: return 0;
     }
 }
@@ -507,6 +543,14 @@ static void free_formula_inner(dna_formula *f) {
 
 void DNA_API bc_c_dna_engine_free(dna_engine *engine) {
     if (!engine) return;
+    for (size_t i = 0; i < engine->book_count; i++) {
+        if (engine->books[i]) {
+            bc_buf_free(&engine->books[i]->state);
+            bc_buf_free(&engine->books[i]->last_saved);
+            free(engine->books[i]);
+        }
+    }
+    free(engine->books);
     for (size_t i = 0; i < engine->formula_count; i++) {
         if (engine->formulas[i]) free_formula_inner(engine->formulas[i]);
     }
@@ -836,4 +880,308 @@ void DNA_API bc_c_dna_answer(dna_call_context *call, const dna_value *value) {
     if (!call || !value) return;
     call->answered = *value;
     call->has_answer = 1;
+}
+
+/* ---- Layer 3 (`dnacalc.h`) Workbook & Excel Object Model Bridge ---- */
+
+typedef struct bc_file_sink {
+    bc_buf buf;
+} bc_file_sink;
+
+void DNA_API bc_c_dna_give_file(void *sink, const void *bytes, size_t length) {
+    if (!sink || (!bytes && length > 0)) return;
+    bc_file_sink *fs = (bc_file_sink *)sink;
+    bc_buf_bytes(&fs->buf, bytes, length);
+}
+
+int32_t DNA_API bc_c_dna_allow_macros(dna_engine *engine, uint32_t level) {
+    int tc = check_thread(engine); if (tc != DNA_OK) return tc;
+    if (engine->has_opened_book) {
+        set_error(engine, "macro policy must be set before opening the first workbook");
+        return DNA_REFUSED;
+    }
+    if (level > DNA_MACROS_UNGUARDED) return DNA_BAD_ARGUMENT;
+    engine->macro_level = level;
+    return DNA_OK;
+}
+
+int32_t DNA_API bc_c_dna_read_files_with(dna_engine *engine, dna_reader reader, void *user) {
+    int tc = check_thread(engine); if (tc != DNA_OK) return tc;
+    if (engine->has_opened_book) {
+        set_error(engine, "file reader must be set before opening the first workbook");
+        return DNA_REFUSED;
+    }
+    engine->reader = reader;
+    engine->reader_user = user;
+    return DNA_OK;
+}
+
+static int run_book_op(
+    dna_engine *e, dna_workbook *book, uint32_t op,
+    const uint8_t *addr, size_t addr_len,
+    const uint8_t *text, size_t text_len,
+    const uint8_t *args, size_t args_len,
+    const uint8_t *raw, size_t raw_len,
+    uint64_t p64, uint32_t p32a, uint32_t p32b,
+    bc_buf *out_ans)
+{
+    size_t cap = 65536u;
+    size_t out_len = 0;
+    const uint8_t *in_st = (book && book->state.data) ? book->state.data : (const uint8_t *)"";
+    size_t in_st_len = book ? book->state.len : 0u;
+    static const uint8_t empty[1] = { 0 };
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!out) return DNA_FAILED;
+    int32_t rc = bc_ffi_host_book_op(
+        op, e->date_1904, e->macro_level,
+        in_st, in_st_len,
+        addr ? addr : empty, addr_len,
+        text ? text : empty, text_len,
+        args ? args : empty, args_len,
+        raw ? raw : empty, raw_len,
+        p64, p32a, p32b,
+        out, cap, &out_len);
+    if (rc == -2 && out_len > cap) {
+        uint8_t *nd = (uint8_t *)realloc(out, out_len);
+        if (!nd) { free(out); return DNA_FAILED; }
+        out = nd; cap = out_len;
+        rc = bc_ffi_host_book_op(
+            op, e->date_1904, e->macro_level,
+            in_st, in_st_len,
+            addr ? addr : empty, addr_len,
+            text ? text : empty, text_len,
+            args ? args : empty, args_len,
+            raw ? raw : empty, raw_len,
+            p64, p32a, p32b,
+            out, cap, &out_len);
+    }
+    if (rc != 0) {
+        free(out);
+        if (rc == 2 || rc == 3) return DNA_REFUSED;
+        return DNA_FAILED;
+    }
+    size_t pos = 0;
+    if (out_len < 8) { free(out); return DNA_FAILED; }
+    uint32_t st_len = 0, ans_len = 0;
+    memcpy(&st_len, out + pos, 4); pos += 4;
+    if (pos + st_len + 4 > out_len) { free(out); return DNA_FAILED; }
+    if (book) {
+        bc_buf new_st; bc_buf_init(&new_st);
+        bc_buf_bytes(&new_st, out + pos, st_len);
+        if (new_st.oom) { bc_buf_free(&new_st); free(out); return DNA_FAILED; }
+        bc_buf_free(&book->state);
+        book->state = new_st;
+    }
+    pos += st_len;
+    memcpy(&ans_len, out + pos, 4); pos += 4;
+    if (pos + ans_len > out_len) { free(out); return DNA_FAILED; }
+    if (out_ans && ans_len > 0) {
+        bc_buf_bytes(out_ans, out + pos, ans_len);
+        if (out_ans->oom) { free(out); return DNA_FAILED; }
+    }
+    free(out);
+    return DNA_OK;
+}
+
+static dna_workbook *alloc_book_handle(dna_engine *e) {
+    dna_workbook *b = (dna_workbook *)calloc(1, sizeof(dna_workbook));
+    if (!b) return NULL;
+    b->engine = e;
+    bc_buf_init(&b->state);
+    bc_buf_init(&b->last_saved);
+    dna_workbook **nb = (dna_workbook **)realloc(e->books, (e->book_count + 1u) * sizeof(dna_workbook *));
+    if (!nb) { free(b); return NULL; }
+    e->books = nb;
+    e->books[e->book_count++] = b;
+    e->has_opened_book = 1;
+    return b;
+}
+
+static int check_book(dna_workbook *book) {
+    if (!book || book->closed || !book->engine) return DNA_BAD_ARGUMENT;
+    return check_thread(book->engine);
+}
+
+static int encode_u16_arg(const dna_char *s, bc_buf *out) {
+    if (!s) return 1;
+    return utf16_to_utf8_buf(s, bc_c_dna_length(s), out);
+}
+
+static int encode_arg_list_wire(const dna_value *args, uint32_t count, bc_buf *out) {
+    bc_buf_u32(out, count);
+    for (uint32_t i = 0; i < count; i++) {
+        if (!encode_dna_value(&args[i], out)) return 0;
+    }
+    return !out->oom;
+}
+
+int32_t DNA_API bc_c_dna_workbook_new(dna_engine *engine, dna_workbook **book) {
+    int tc = check_thread(engine); if (tc != DNA_OK) return tc;
+    if (!book) return DNA_BAD_ARGUMENT;
+    dna_workbook *b = alloc_book_handle(engine);
+    if (!b) return DNA_FAILED;
+    int rc = run_book_op(engine, b, 0u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, NULL);
+    if (rc != DNA_OK) { b->closed = 1; return rc; }
+    *book = b;
+    return DNA_OK;
+}
+
+int32_t DNA_API bc_c_dna_workbook_open_bytes(dna_engine *engine, const dna_char *name, const void *bytes, size_t length, dna_workbook **book) {
+    int tc = check_thread(engine); if (tc != DNA_OK) return tc;
+    if (!name || !book || (!bytes && length > 0)) return DNA_BAD_ARGUMENT;
+    bc_buf nb; bc_buf_init(&nb);
+    if (!encode_u16_arg(name, &nb)) { bc_buf_free(&nb); return DNA_REFUSED; }
+    dna_workbook *b = alloc_book_handle(engine);
+    if (!b) { bc_buf_free(&nb); return DNA_FAILED; }
+    int rc = run_book_op(engine, b, 1u, NULL, 0, nb.data, nb.len, NULL, 0, (const uint8_t *)bytes, length, 0, 0, 0, NULL);
+    bc_buf_free(&nb);
+    if (rc != DNA_OK) { b->closed = 1; return rc; }
+    *book = b;
+    return DNA_OK;
+}
+
+int32_t DNA_API bc_c_dna_workbook_open(dna_engine *engine, const dna_char *path, dna_workbook **book) {
+    int tc = check_thread(engine); if (tc != DNA_OK) return tc;
+    if (!path || !book) return DNA_BAD_ARGUMENT;
+    bc_buf pb; bc_buf_init(&pb);
+    if (!encode_u16_arg(path, &pb)) { bc_buf_free(&pb); return DNA_REFUSED; }
+    char *cpath = dup_buf_cstr(&pb, NULL);
+    if (!cpath) { bc_buf_free(&pb); return DNA_FAILED; }
+    FILE *fp = fopen(cpath, "rb");
+    free(cpath);
+    if (!fp) { bc_buf_free(&pb); set_error(engine, "could not open workbook file"); return DNA_FAILED; }
+    bc_buf raw; bc_buf_init(&raw);
+    uint8_t chunk[8192];
+    size_t n = 0;
+    while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) bc_buf_bytes(&raw, chunk, n);
+    fclose(fp);
+    if (raw.oom) { bc_buf_free(&raw); bc_buf_free(&pb); return DNA_FAILED; }
+    int32_t rc = bc_c_dna_workbook_open_bytes(engine, path, raw.data, raw.len, book);
+    bc_buf_free(&raw); bc_buf_free(&pb);
+    return rc;
+}
+
+int32_t DNA_API bc_c_dna_workbook_save_bytes(dna_workbook *book, const uint8_t **bytes, size_t *length) {
+    int tc = check_book(book); if (tc != DNA_OK) return tc;
+    if (!bytes || !length) return DNA_BAD_ARGUMENT;
+    bc_buf ans; bc_buf_init(&ans);
+    int rc = run_book_op(book->engine, book, 2u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, &ans);
+    if (rc != DNA_OK) { bc_buf_free(&ans); return rc; }
+    bc_buf_free(&book->last_saved);
+    book->last_saved = ans;
+    *bytes = book->last_saved.data;
+    *length = book->last_saved.len;
+    return DNA_OK;
+}
+
+int32_t DNA_API bc_c_dna_workbook_save(dna_workbook *book, const dna_char *path) {
+    int tc = check_book(book); if (tc != DNA_OK) return tc;
+    if (!path) return DNA_BAD_ARGUMENT;
+    const uint8_t *bytes = NULL; size_t len = 0;
+    int32_t rc = bc_c_dna_workbook_save_bytes(book, &bytes, &len);
+    if (rc != DNA_OK) return rc;
+    bc_buf pb; bc_buf_init(&pb);
+    if (!encode_u16_arg(path, &pb)) { bc_buf_free(&pb); return DNA_REFUSED; }
+    char *cpath = dup_buf_cstr(&pb, NULL);
+    bc_buf_free(&pb);
+    if (!cpath) return DNA_FAILED;
+    FILE *fp = fopen(cpath, "wb");
+    free(cpath);
+    if (!fp) return DNA_FAILED;
+    size_t wrote = len ? fwrite(bytes, 1, len, fp) : 0;
+    fclose(fp);
+    return (wrote == len) ? DNA_OK : DNA_FAILED;
+}
+
+void DNA_API bc_c_dna_workbook_close(dna_workbook *book) {
+    if (!book || book->closed) return;
+    book->closed = 1;
+    bc_buf_free(&book->state);
+    bc_buf_free(&book->last_saved);
+}
+
+int32_t DNA_API bc_c_dna_enter(dna_workbook *book, const dna_char *address, const dna_char *text) {
+    int tc = check_book(book); if (tc != DNA_OK) return tc;
+    if (!address || !text) return DNA_BAD_ARGUMENT;
+    bc_buf ab, tb; bc_buf_init(&ab); bc_buf_init(&tb);
+    if (!encode_u16_arg(address, &ab) || !encode_u16_arg(text, &tb)) {
+        bc_buf_free(&ab); bc_buf_free(&tb); return DNA_REFUSED;
+    }
+    int rc = run_book_op(book->engine, book, 3u, ab.data, ab.len, tb.data, tb.len, NULL, 0, NULL, 0, 0, 0, 0, NULL);
+    bc_buf_free(&ab); bc_buf_free(&tb);
+    return rc;
+}
+
+int32_t DNA_API bc_c_dna_set(dna_workbook *book, const dna_char *address, const dna_value *cells, uint32_t count) {
+    int tc = check_book(book); if (tc != DNA_OK) return tc;
+    if (!address || (count > 0 && !cells)) return DNA_BAD_ARGUMENT;
+    bc_buf ab, vb; bc_buf_init(&ab); bc_buf_init(&vb);
+    if (!encode_u16_arg(address, &ab) || !encode_arg_list_wire(cells, count, &vb)) {
+        bc_buf_free(&ab); bc_buf_free(&vb); return DNA_REFUSED;
+    }
+    int rc = run_book_op(book->engine, book, 4u, ab.data, ab.len, NULL, 0, vb.data, vb.len, NULL, 0, 0, 0, 0, NULL);
+    bc_buf_free(&ab); bc_buf_free(&vb);
+    return rc;
+}
+
+static int32_t run_book_table(dna_workbook *book, uint32_t op, const dna_char *addr, const dna_char *text,
+                              const dna_value *args, uint32_t count, uint64_t p64, uint32_t p32a, uint32_t p32b,
+                              const dna_table **answer)
+{
+    int tc = check_book(book); if (tc != DNA_OK) return tc;
+    if (!answer) return DNA_BAD_ARGUMENT;
+    bc_buf ab, tb, vb, ans; bc_buf_init(&ab); bc_buf_init(&tb); bc_buf_init(&vb); bc_buf_init(&ans);
+    if ((addr && !encode_u16_arg(addr, &ab)) || (text && !encode_u16_arg(text, &tb)) || (count > 0 && !encode_arg_list_wire(args, count, &vb))) {
+        bc_buf_free(&ab); bc_buf_free(&tb); bc_buf_free(&vb); return DNA_REFUSED;
+    }
+    int rc = run_book_op(book->engine, book, op, ab.data, ab.len, tb.data, tb.len, vb.data, vb.len, NULL, 0, p64, p32a, p32b, &ans);
+    bc_buf_free(&ab); bc_buf_free(&tb); bc_buf_free(&vb);
+    if (rc == DNA_OK) rc = decode_table(ans.data, ans.len, answer, book->engine);
+    bc_buf_free(&ans);
+    return rc;
+}
+
+int32_t DNA_API bc_c_dna_get(dna_workbook *book, const dna_char *address, const dna_table **answer) {
+    if (!address) return DNA_BAD_ARGUMENT;
+    return run_book_table(book, 5u, address, NULL, NULL, 0, 0, 0, 0, answer);
+}
+
+int32_t DNA_API bc_c_dna_why(dna_workbook *book, const dna_char *address, const dna_table **answer) {
+    if (!address) return DNA_BAD_ARGUMENT;
+    return run_book_table(book, 6u, address, NULL, NULL, 0, 0, 0, 0, answer);
+}
+
+int32_t DNA_API bc_c_dna_calculate(dna_workbook *book, int32_t everything) {
+    int tc = check_book(book); if (tc != DNA_OK) return tc;
+    return run_book_op(book->engine, book, 7u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, everything ? 1u : 0u, 0, NULL);
+}
+
+int32_t DNA_API bc_c_dna_workbook_formula(dna_workbook *book, const dna_char *cell, const dna_table **answer) {
+    if (!cell) return DNA_BAD_ARGUMENT;
+    return run_book_table(book, 8u, cell, NULL, NULL, 0, 0, 0, 0, answer);
+}
+
+int32_t DNA_API bc_c_dna_workbook_steps(dna_workbook *book, const dna_char *cell, const dna_table **answer) {
+    if (!cell) return DNA_BAD_ARGUMENT;
+    return run_book_table(book, 9u, cell, NULL, NULL, 0, 0, 0, 0, answer);
+}
+
+int32_t DNA_API bc_c_dna_workbook_part(dna_workbook *book, const dna_char *cell, uint32_t start, uint32_t length, const dna_table **answer) {
+    if (!cell) return DNA_BAD_ARGUMENT;
+    return run_book_table(book, 10u, cell, NULL, NULL, 0, 0, start, length, answer);
+}
+
+int32_t DNA_API bc_c_dna_member(dna_workbook *book, uint64_t object, const dna_char *member, int32_t how,
+                                const dna_value *arguments, uint32_t count, const dna_table **answer) {
+    if (!member || (count > 0 && !arguments)) return DNA_BAD_ARGUMENT;
+    return run_book_table(book, 11u, NULL, member, arguments, count, object, (uint32_t)how, 0, answer);
+}
+
+int32_t DNA_API bc_c_dna_class(dna_workbook *book, uint64_t object, const dna_table **answer) {
+    return run_book_table(book, 12u, NULL, NULL, NULL, 0, object, 0, 0, answer);
+}
+
+void DNA_API bc_c_dna_release(dna_workbook *book, uint64_t object) {
+    if (check_book(book) != DNA_OK) return;
+    (void)run_book_op(book->engine, book, 13u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, object, 0, 0, NULL);
 }

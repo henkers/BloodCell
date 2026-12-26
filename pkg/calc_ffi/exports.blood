@@ -36,6 +36,26 @@ extern service DnaCBridge {
     fn highlight(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_highlight"
     fn define(engine: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, function: Option<std.ffi.Ptr<u8>>, user: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_define"
     fn answer(call: Option<std.ffi.Ptr<u8>>, value: Option<std.ffi.Ptr<u8>>) = "bc_c_dna_answer"
+    fn allow_macros(engine: Option<std.ffi.Ptr<u8>>, level: u32) -> i32 = "bc_c_dna_allow_macros"
+    fn read_files_with(engine: Option<std.ffi.Ptr<u8>>, reader: Option<std.ffi.Ptr<u8>>, user: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_read_files_with"
+    fn give_file(sink: Option<std.ffi.Ptr<u8>>, bytes: Option<std.ffi.Ptr<u8>>, length: std.ffi.CSize) = "bc_c_dna_give_file"
+    fn workbook_new(engine: Option<std.ffi.Ptr<u8>>, book: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_workbook_new"
+    fn workbook_open(engine: Option<std.ffi.Ptr<u8>>, path: Option<std.ffi.Ptr<u8>>, book: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_workbook_open"
+    fn workbook_open_bytes(engine: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, bytes: Option<std.ffi.Ptr<u8>>, length: std.ffi.CSize, book: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_workbook_open_bytes"
+    fn workbook_save(book: Option<std.ffi.Ptr<u8>>, path: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_workbook_save"
+    fn workbook_save_bytes(book: Option<std.ffi.Ptr<u8>>, bytes: Option<std.ffi.Ptr<u8>>, length: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_workbook_save_bytes"
+    fn workbook_close(book: Option<std.ffi.Ptr<u8>>) = "bc_c_dna_workbook_close"
+    fn enter(book: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_enter"
+    fn set(book: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, cells: Option<std.ffi.Ptr<u8>>, count: u32) -> i32 = "bc_c_dna_set"
+    fn get(book: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_get"
+    fn why(book: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_why"
+    fn calculate(book: Option<std.ffi.Ptr<u8>>, everything: i32) -> i32 = "bc_c_dna_calculate"
+    fn workbook_formula(book: Option<std.ffi.Ptr<u8>>, cell: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_workbook_formula"
+    fn workbook_steps(book: Option<std.ffi.Ptr<u8>>, cell: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_workbook_steps"
+    fn workbook_part(book: Option<std.ffi.Ptr<u8>>, cell: Option<std.ffi.Ptr<u8>>, start: u32, length: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_workbook_part"
+    fn member(book: Option<std.ffi.Ptr<u8>>, object: u64, member_name: Option<std.ffi.Ptr<u8>>, how: i32, arguments: Option<std.ffi.Ptr<u8>>, count: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_member"
+    fn om_class(book: Option<std.ffi.Ptr<u8>>, object: u64, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_class"
+    fn release(book: Option<std.ffi.Ptr<u8>>, object: u64) = "bc_c_dna_release"
 }
 
 @export("dna_version") pub fn dna_version() -> u32 needs { DnaCBridge } { DnaCBridge.version() }
@@ -68,3 +88,23 @@ extern service DnaCBridge {
 @export("dna_highlight") pub fn dna_highlight(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.highlight(engine, text, answer) }
 @export("dna_define") pub fn dna_define(engine: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, function: Option<std.ffi.Ptr<u8>>, user: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.define(engine, name, function, user) }
 @export("dna_answer") pub fn dna_answer(call: Option<std.ffi.Ptr<u8>>, value: Option<std.ffi.Ptr<u8>>) needs { DnaCBridge } { DnaCBridge.answer(call, value) }
+@export("dna_allow_macros") pub fn dna_allow_macros(engine: Option<std.ffi.Ptr<u8>>, level: u32) -> i32 needs { DnaCBridge } { DnaCBridge.allow_macros(engine, level) }
+@export("dna_read_files_with") pub fn dna_read_files_with(engine: Option<std.ffi.Ptr<u8>>, reader: Option<std.ffi.Ptr<u8>>, user: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.read_files_with(engine, reader, user) }
+@export("dna_give_file") pub fn dna_give_file(sink: Option<std.ffi.Ptr<u8>>, bytes: Option<std.ffi.Ptr<u8>>, length: std.ffi.CSize) needs { DnaCBridge } { DnaCBridge.give_file(sink, bytes, length) }
+@export("dna_workbook_new") pub fn dna_workbook_new(engine: Option<std.ffi.Ptr<u8>>, book: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.workbook_new(engine, book) }
+@export("dna_workbook_open") pub fn dna_workbook_open(engine: Option<std.ffi.Ptr<u8>>, path: Option<std.ffi.Ptr<u8>>, book: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.workbook_open(engine, path, book) }
+@export("dna_workbook_open_bytes") pub fn dna_workbook_open_bytes(engine: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, bytes: Option<std.ffi.Ptr<u8>>, length: std.ffi.CSize, book: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.workbook_open_bytes(engine, name, bytes, length, book) }
+@export("dna_workbook_save") pub fn dna_workbook_save(book: Option<std.ffi.Ptr<u8>>, path: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.workbook_save(book, path) }
+@export("dna_workbook_save_bytes") pub fn dna_workbook_save_bytes(book: Option<std.ffi.Ptr<u8>>, bytes: Option<std.ffi.Ptr<u8>>, length: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.workbook_save_bytes(book, bytes, length) }
+@export("dna_workbook_close") pub fn dna_workbook_close(book: Option<std.ffi.Ptr<u8>>) needs { DnaCBridge } { DnaCBridge.workbook_close(book) }
+@export("dna_enter") pub fn dna_enter(book: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.enter(book, address, text) }
+@export("dna_set") pub fn dna_set(book: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, cells: Option<std.ffi.Ptr<u8>>, count: u32) -> i32 needs { DnaCBridge } { DnaCBridge.set(book, address, cells, count) }
+@export("dna_get") pub fn dna_get(book: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.get(book, address, answer) }
+@export("dna_why") pub fn dna_why(book: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.why(book, address, answer) }
+@export("dna_calculate") pub fn dna_calculate(book: Option<std.ffi.Ptr<u8>>, everything: i32) -> i32 needs { DnaCBridge } { DnaCBridge.calculate(book, everything) }
+@export("dna_workbook_formula") pub fn dna_workbook_formula(book: Option<std.ffi.Ptr<u8>>, cell: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.workbook_formula(book, cell, answer) }
+@export("dna_workbook_steps") pub fn dna_workbook_steps(book: Option<std.ffi.Ptr<u8>>, cell: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.workbook_steps(book, cell, answer) }
+@export("dna_workbook_part") pub fn dna_workbook_part(book: Option<std.ffi.Ptr<u8>>, cell: Option<std.ffi.Ptr<u8>>, start: u32, length: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.workbook_part(book, cell, start, length, answer) }
+@export("dna_member") pub fn dna_member(book: Option<std.ffi.Ptr<u8>>, object: u64, member_name: Option<std.ffi.Ptr<u8>>, how: i32, arguments: Option<std.ffi.Ptr<u8>>, count: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.member(book, object, member_name, how, arguments, count, answer) }
+@export("dna_class") pub fn dna_class(book: Option<std.ffi.Ptr<u8>>, object: u64, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.om_class(book, object, answer) }
+@export("dna_release") pub fn dna_release(book: Option<std.ffi.Ptr<u8>>, object: u64) needs { DnaCBridge } { DnaCBridge.release(book, object) }

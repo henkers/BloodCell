@@ -1,0 +1,421 @@
+namespace calc_ffi
+
+// Pure-Blood Layer 3 (`dnacalc.h`) workbook & Excel Object Model wire bridge.
+// Runs statelessly against a serialized `calc_host.WorkbookState` snapshot owned by `dna_workbook`
+// in `c/dna_handles.c` — zero mutable globals, strict per-engine thread isolation.
+
+priv fn read_u8_w(buf: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= buf.len { return .None }
+    let b = buf[pos]
+    pos += 1u64
+    .Some(b)
+}
+
+priv fn read_u64_w(buf: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 8u64 > buf.len { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    pos += 8u64
+    .Some(v)
+}
+
+priv fn push_u16_w(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 0xFFu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u64_w(mut out: std.bytes.Bytes, v: u64) {
+    for i in 0u64..8u64 {
+        out.push_byte(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn origin_from_u8(b: u8) -> calc_doc.CellOrigin {
+    match b {
+        1u8 => .Calculated
+        2u8 => .FromFile
+        3u8 => .OutOfDate
+        4u8 => .Unsupported
+        _ => .Entered
+    }
+}
+
+priv fn origin_to_u8(o: calc_doc.CellOrigin) -> u8 {
+    match o {
+        .Entered => 0u8
+        .Calculated => 1u8
+        .FromFile => 2u8
+        .OutOfDate => 3u8
+        .Unsupported => 4u8
+    }
+}
+
+priv fn macro_from_u32(level: u32) -> calc_security.MacroSecurity {
+    match level {
+        1u32 => .Guarded
+        2u32 => .Unguarded
+        _ => .Off
+    }
+}
+
+priv fn encode_om_obj(mut out: std.bytes.Bytes, h: u64, o: calc_host.OmObject) {
+    push_u64_w(mut out, h)
+    match o {
+        .Application => { out.push_byte(0u8) }
+        .Workbooks => { out.push_byte(1u8) }
+        .Workbook { .. } => { out.push_byte(2u8) }
+        .Worksheets { .. } => { out.push_byte(3u8) }
+        .Worksheet { sheet, .. } => { out.push_byte(4u8); push_u32_le(mut out, sheet) }
+        .Range { sheet, top, left, bottom, right, .. } => {
+            out.push_byte(5u8)
+            push_u32_le(mut out, sheet); push_u32_le(mut out, top); push_u32_le(mut out, left)
+            push_u32_le(mut out, bottom); push_u32_le(mut out, right)
+        }
+        .Names { .. } => { out.push_byte(6u8) }
+        .Tables { sheet, .. } => { out.push_byte(7u8); push_u32_le(mut out, sheet) }
+        .Shapes { sheet, .. } => { out.push_byte(8u8); push_u32_le(mut out, sheet) }
+        .Charts { sheet, .. } => { out.push_byte(9u8); push_u32_le(mut out, sheet) }
+        .Font { sheet, top, left, bottom, right, .. } => {
+            out.push_byte(10u8)
+            push_u32_le(mut out, sheet); push_u32_le(mut out, top); push_u32_le(mut out, left)
+            push_u32_le(mut out, bottom); push_u32_le(mut out, right)
+        }
+        .Interior { sheet, top, left, bottom, right, .. } => {
+            out.push_byte(11u8)
+            push_u32_le(mut out, sheet); push_u32_le(mut out, top); push_u32_le(mut out, left)
+            push_u32_le(mut out, bottom); push_u32_le(mut out, right)
+        }
+    }
+}
+
+priv fn decode_om_obj(buf: [u8], mut pos: u64, book_id: u64) -> Option<(u64, calc_host.OmObject)> {
+    let .Some(h) = read_u64_w(buf, mut pos) else { return .None }
+    let .Some(tag) = read_u8_w(buf, mut pos) else { return .None }
+    match tag {
+        0u8 => .Some((h, .Application))
+        1u8 => .Some((h, .Workbooks))
+        2u8 => .Some((h, .Workbook { book_id }))
+        3u8 => .Some((h, .Worksheets { book_id }))
+        4u8 => { let .Some(sh) = read_u32_le(buf, mut pos) else { return .None }; .Some((h, .Worksheet { book_id, sheet: sh })) }
+        5u8 => {
+            let .Some(sh) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(t) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(l) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(b) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(r) = read_u32_le(buf, mut pos) else { return .None }
+            .Some((h, .Range { book_id, sheet: sh, top: t, left: l, bottom: b, right: r }))
+        }
+        6u8 => .Some((h, .Names { book_id }))
+        7u8 => { let .Some(sh) = read_u32_le(buf, mut pos) else { return .None }; .Some((h, .Tables { book_id, sheet: sh })) }
+        8u8 => { let .Some(sh) = read_u32_le(buf, mut pos) else { return .None }; .Some((h, .Shapes { book_id, sheet: sh })) }
+        9u8 => { let .Some(sh) = read_u32_le(buf, mut pos) else { return .None }; .Some((h, .Charts { book_id, sheet: sh })) }
+        10u8 => {
+            let .Some(sh) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(t) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(l) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(b) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(r) = read_u32_le(buf, mut pos) else { return .None }
+            .Some((h, .Font { book_id, sheet: sh, top: t, left: l, bottom: b, right: r }))
+        }
+        11u8 => {
+            let .Some(sh) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(t) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(l) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(b) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(r) = read_u32_le(buf, mut pos) else { return .None }
+            .Some((h, .Interior { book_id, sheet: sh, top: t, left: l, bottom: b, right: r }))
+        }
+        _ => .None
+    }
+}
+
+priv fn serialize_book(book: calc_host.WorkbookState) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    push_u64_w(mut out, book.id)
+    push_u32_le(mut out, book.active_sheet)
+    push_u32_le(mut out, if book.eng.host.env.date_sys is .System1904 { 1u32 } else { 0u32 })
+    push_u32_le(mut out, if book.doc.vba.has_vba { 1u32 } else { 0u32 })
+    push_str_wire(mut out, book.name)
+    push_u32_le(mut out, book.eng.host.sheets.len().to_u32())
+    for sn in book.eng.host.sheets { push_str_wire(mut out, sn) }
+
+    let keys: Vec<u64> = []
+    let seen = Set.new<u64>()
+    for k in book.eng.host.cells.keys() { seen.insert(k); keys.push(k) }
+    for k in book.eng.host.formulas.keys() {
+        if !seen.contains(k) { seen.insert(k); keys.push(k) }
+    }
+    push_u32_le(mut out, keys.len().to_u32())
+    for k in keys {
+        let (sh, r, c) = calc_fml.unpack_cell_key(k)
+        push_u32_le(mut out, sh); push_u32_le(mut out, r); push_u32_le(mut out, c)
+        out.push_byte(origin_to_u8(book.origins.get_cloned(k) ?? .Entered))
+        push_str_wire(mut out, book.eng.host.formulas.get_cloned(k) ?? "")
+        push_str_wire(mut out, book.why_map.get_cloned(k) ?? "")
+        encode_value_wire(mut out, book.eng.host.get_cell(sh, r, c))
+    }
+
+    push_u32_le(mut out, book.eng.host.names.len().to_u32())
+    for nk in book.eng.host.names.keys() {
+        push_str_wire(mut out, nk)
+        push_str_wire(mut out, book.eng.host.names.get_cloned(nk) ?? "")
+    }
+    push_u64_w(mut out, book.om_next_id)
+    push_u32_le(mut out, book.om_objects.len().to_u32())
+    for ok in book.om_objects.keys() {
+        if book.om_objects.get_cloned(ok) is .Some(obj) {
+            encode_om_obj(mut out, ok, obj)
+        }
+    }
+    push_u32_le(mut out, book.font_bold.len().to_u32())
+    for fk in book.font_bold.keys() {
+        push_u64_w(mut out, fk)
+        out.push_byte(if book.font_bold.get_cloned(fk) ?? false { 1u8 } else { 0u8 })
+    }
+    push_u32_le(mut out, book.fill_color.len().to_u32())
+    for ck in book.fill_color.keys() {
+        push_u64_w(mut out, ck)
+        push_u32_le(mut out, book.fill_color.get_cloned(ck) ?? 0u32)
+    }
+    out
+}
+
+priv fn deserialize_book(buf: [u8], date_1904_default: u32, macro_level: u32) -> Option<calc_host.WorkbookState> {
+    let pos: u64 = 0u64
+    let .Some(bid) = read_u64_w(buf, mut pos) else { return .None }
+    let .Some(active_sh) = read_u32_le(buf, mut pos) else { return .None }
+    let .Some(d1904) = read_u32_le(buf, mut pos) else { return .None }
+    let .Some(has_vba) = read_u32_le(buf, mut pos) else { return .None }
+    let .Some(bname) = read_str_wire(buf, mut pos) else { return .None }
+    let .Some(scnt) = read_u32_le(buf, mut pos) else { return .None }
+
+    let sess = calc_host.HostSession.new()
+    sess.macro_policy = macro_from_u32(macro_level)
+    let id = calc_host.book_new(mut sess)
+    let book = sess.books.get_cloned(id) ?? { return .None }
+    book.id = bid
+    book.name = bname
+    book.active_sheet = active_sh
+    book.eng.host.env.date_sys = if d1904 != 0u32 || date_1904_default != 0u32 { .System1904 } else { .System1900 }
+    book.doc.vba.has_vba = has_vba != 0u32
+
+    book.eng.host.sheets.clear()
+    book.doc.sheets.clear()
+    for si in 0u32..scnt {
+        let .Some(sn) = read_str_wire(buf, mut pos) else { return .None }
+        let _ = book.eng.ensure_sheet(sn.clone())
+        book.doc.sheets.push(calc_doc.SheetDoc.new(sn, si + 1u32))
+    }
+    let .Some(ccnt) = read_u32_le(buf, mut pos) else { return .None }
+    for _ in 0u32..ccnt {
+        let .Some(sh) = read_u32_le(buf, mut pos) else { return .None }
+        let .Some(r) = read_u32_le(buf, mut pos) else { return .None }
+        let .Some(c) = read_u32_le(buf, mut pos) else { return .None }
+        let .Some(orig_b) = read_u8_w(buf, mut pos) else { return .None }
+        let .Some(fml) = read_str_wire(buf, mut pos) else { return .None }
+        let .Some(why) = read_str_wire(buf, mut pos) else { return .None }
+        let .Some(val) = decode_value_wire(buf, mut pos) else { return .None }
+        let key = calc_fml.pack_cell_key(sh, r, c)
+        if !fml.is_empty() {
+            book.eng.set_formula(sh, r, c, fml)
+            if !val.is_empty() {
+                book.eng.host.set_cell(sh, r, c, val)
+            }
+        } else {
+            book.eng.set_value(sh, r, c, val)
+        }
+        book.origins.insert(key, origin_from_u8(orig_b))
+        if !why.is_empty() { book.why_map.insert(key, why) }
+    }
+    let .Some(ncnt) = read_u32_le(buf, mut pos) else { return .None }
+    for _ in 0u32..ncnt {
+        let .Some(nm) = read_str_wire(buf, mut pos) else { return .None }
+        let .Some(fx) = read_str_wire(buf, mut pos) else { return .None }
+        book.eng.set_name(nm, fx)
+    }
+    // Preserve dirty flags only for cells actually marked OutOfDate (not Entered/Calculated/FromFile).
+    book.eng.dirty.clear()
+    for dk in book.origins.keys() {
+        if book.origins.get_cloned(dk) is .Some(.OutOfDate) {
+            book.eng.dirty.push(dk)
+        }
+    }
+    let .Some(next_om) = read_u64_w(buf, mut pos) else { return .None }
+    let .Some(ocnt) = read_u32_le(buf, mut pos) else { return .None }
+    book.om_next_id = next_om
+    book.om_objects.clear()
+    for _ in 0u32..ocnt {
+        let .Some((oh, obj)) = decode_om_obj(buf, mut pos, bid) else { return .None }
+        book.om_objects.insert(oh, obj)
+    }
+    let .Some(fcnt) = read_u32_le(buf, mut pos) else { return .None }
+    for _ in 0u32..fcnt {
+        let .Some(fk) = read_u64_w(buf, mut pos) else { return .None }
+        let .Some(fb) = read_u8_w(buf, mut pos) else { return .None }
+        book.font_bold.insert(fk, fb != 0u8)
+    }
+    let .Some(cc_fill) = read_u32_le(buf, mut pos) else { return .None }
+    for _ in 0u32..cc_fill {
+        let .Some(ck) = read_u64_w(buf, mut pos) else { return .None }
+        let .Some(rgb) = read_u32_le(buf, mut pos) else { return .None }
+        book.fill_color.insert(ck, rgb)
+    }
+    .Some(book)
+}
+
+priv fn pack_response(state_buf: std.bytes.Bytes, ans_buf: std.bytes.Bytes, mut out_wire: [u8], mut out_len: u64) -> i32 {
+    let combo = std.bytes.Bytes.with_capacity(8u64 + state_buf.len() + ans_buf.len())
+    push_u32_le(mut combo, state_buf.len().to_u32())
+    combo.push_bytes(state_buf.view_of())
+    push_u32_le(mut combo, ans_buf.len().to_u32())
+    combo.push_bytes(ans_buf.view_of())
+    write_out_buf(combo, mut out_wire, mut out_len)
+}
+
+priv fn encode_text_table(s: str) -> std.bytes.Bytes {
+    let ans = std.bytes.Bytes.with_capacity(32u64)
+    push_u32_le(mut ans, 1u32); push_u32_le(mut ans, 1u32)
+    encode_value_wire(mut ans, calc_value.val_text(s))
+    ans
+}
+
+priv fn decode_arg_list(args_wire: [u8]) -> Vec<calc_value.CellValue> {
+    let out: Vec<calc_value.CellValue> = []
+    let pos: u64 = 0u64
+    let .Some(cnt) = read_u32_le(args_wire, mut pos) else { return out }
+    for _ in 0u32..cnt {
+        if decode_value_wire(args_wire, mut pos) is .Some(v) { out.push(v) } else { break }
+    }
+    out
+}
+
+@export("bc_ffi_host_book_op")
+pub fn bc_ffi_host_book_op(
+    op: u32,
+    date_1904: u32,
+    macro_level: u32,
+    book_in: [u8],
+    addr_utf8: [u8],
+    text_utf8: [u8],
+    args_wire: [u8],
+    raw_bytes: [u8],
+    param_u64: u64,
+    param_u32a: u32,
+    param_u32b: u32,
+    mut out_wire: [u8],
+    mut out_len: u64,
+) -> i32 {
+    let addr = (try std.text.from_utf8_slice(addr_utf8)).ok() ?? ""
+    let text = (try std.text.from_utf8_slice(text_utf8)).ok() ?? ""
+    let empty_ans = std.bytes.Bytes.with_capacity(8u64)
+
+    if op == 0u32 {
+        let sess = calc_host.HostSession.new()
+        sess.macro_policy = macro_from_u32(macro_level)
+        let id = calc_host.book_new(mut sess)
+        let book = sess.books.get_cloned(id) ?? { return 1i32 }
+        if date_1904 != 0u32 { book.eng.host.env.date_sys = .System1904 }
+        return pack_response(serialize_book(book), empty_ans, mut out_wire, mut out_len)
+    }
+    if op == 1u32 {
+        let sess = calc_host.HostSession.new()
+        sess.macro_policy = macro_from_u32(macro_level)
+        let id = calc_host.book_open_bytes(mut sess, text, raw_bytes, .None).ok() ?? { return 2i32 }
+        let book = sess.books.get_cloned(id) ?? { return 1i32 }
+        return pack_response(serialize_book(book), empty_ans, mut out_wire, mut out_len)
+    }
+
+    let book = deserialize_book(book_in, date_1904, macro_level) ?? { return 1i32 }
+    match op {
+        2u32 => {
+            let saved = calc_host.book_save_bytes(mut book).ok() ?? { return 2i32 }
+            let ans = std.bytes.Bytes.with_capacity(saved.len())
+            ans.push_bytes(saved.view_of())
+            pack_response(serialize_book(book), ans, mut out_wire, mut out_len)
+        }
+        3u32 => {
+            if calc_host.enter_cell(mut book, addr, text) is .Err(_) { return 3i32 }
+            pack_response(serialize_book(book), empty_ans, mut out_wire, mut out_len)
+        }
+        4u32 => {
+            let vals = decode_arg_list(args_wire)
+            if calc_host.set_cells(mut book, addr, vals.view_of()) is .Err(_) { return 3i32 }
+            pack_response(serialize_book(book), empty_ans, mut out_wire, mut out_len)
+        }
+        5u32 => {
+            let .Ok((vals, rows, cols, orig)) = calc_host.get_cells(mut book, addr) else { return 3i32 }
+            let ans = std.bytes.Bytes.with_capacity(64u64)
+            push_u32_le(mut ans, rows); push_u32_le(mut ans, cols)
+            let st_code = calc_doc.CellOrigin.dna_state_code(orig)
+            for v in vals {
+                ans.push_byte(9u8)
+                push_u16_w(mut ans, st_code)
+                encode_value_wire(mut ans, v)
+            }
+            pack_response(serialize_book(book), ans, mut out_wire, mut out_len)
+        }
+        6u32 => {
+            let .Ok(why) = calc_host.why_cell(mut book, addr) else { return 3i32 }
+            pack_response(serialize_book(book), encode_text_table(why), mut out_wire, mut out_len)
+        }
+        7u32 => {
+            calc_host.calculate(mut book, param_u32a != 0u32)
+            pack_response(serialize_book(book), empty_ans, mut out_wire, mut out_len)
+        }
+        8u32 => {
+            let .Ok(fml) = calc_host.book_formula_text(mut book, addr) else { return 3i32 }
+            pack_response(serialize_book(book), encode_text_table(fml), mut out_wire, mut out_len)
+        }
+        9u32 => {
+            let .Ok(steps) = calc_host.book_formula_steps(mut book, addr) else { return 3i32 }
+            let ans = std.bytes.Bytes.with_capacity(128u64)
+            push_u32_le(mut ans, steps.len().to_u32()); push_u32_le(mut ans, 4u32)
+            for st in steps {
+                encode_value_wire(mut ans, calc_value.val_num(st.start.to_f64()))
+                encode_value_wire(mut ans, calc_value.val_num(st.len.to_f64()))
+                encode_value_wire(mut ans, calc_value.val_num(st.depth.to_f64()))
+                encode_value_wire(mut ans, st.value)
+            }
+            pack_response(serialize_book(book), ans, mut out_wire, mut out_len)
+        }
+        10u32 => {
+            let .Ok(v) = calc_host.book_formula_part(mut book, addr, param_u32a.to_u64(), param_u32b.to_u64()) else { return 3i32 }
+            let ans = std.bytes.Bytes.with_capacity(32u64)
+            push_u32_le(mut ans, 1u32); push_u32_le(mut ans, 1u32)
+            encode_value_wire(mut ans, v)
+            pack_response(serialize_book(book), ans, mut out_wire, mut out_len)
+        }
+        11u32 => {
+            let args = decode_arg_list(args_wire)
+            let .Ok(res) = calc_host.om_member(mut book, param_u64, text, param_u32a.to_i32(), args.view_of()) else { return 3i32 }
+            let ans = std.bytes.Bytes.with_capacity(64u64)
+            match res {
+                .Val { value } => {
+                    push_u32_le(mut ans, 1u32); push_u32_le(mut ans, 1u32)
+                    encode_value_wire(mut ans, value)
+                }
+                .Obj { handle, .. } => {
+                    push_u32_le(mut ans, 1u32); push_u32_le(mut ans, 1u32)
+                    ans.push_byte(8u8)
+                    push_u64_w(mut ans, handle)
+                }
+                .Table { values, rows, cols } => {
+                    push_u32_le(mut ans, rows); push_u32_le(mut ans, cols)
+                    for v in values { encode_value_wire(mut ans, v) }
+                }
+            }
+            pack_response(serialize_book(book), ans, mut out_wire, mut out_len)
+        }
+        12u32 => {
+            let .Ok(cls) = calc_host.om_class(book, param_u64) else { return 3i32 }
+            pack_response(serialize_book(book), encode_text_table(cls), mut out_wire, mut out_len)
+        }
+        13u32 => {
+            let _ = calc_host.om_release(mut book, param_u64)
+            pack_response(serialize_book(book), empty_ans, mut out_wire, mut out_len)
+        }
+        _ => 1i32
+    }
+}

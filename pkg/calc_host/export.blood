@@ -1,0 +1,171 @@
+namespace calc_host
+
+// Pure-Blood SVG 1.1 and minimal PDF 1.4 grid exporters (`caps: []`, zero unsafe).
+
+fn esc_xml(s: str) -> str {
+    let out = ""
+    let b: [u8] = s
+    for ch in b {
+        match ch {
+            38u8 => out.push("&amp;")
+            60u8 => out.push("&lt;")
+            62u8 => out.push("&gt;")
+            34u8 => out.push("&quot;")
+            39u8 => out.push("&apos;")
+            _ => out.push_byte(ch)
+        }
+    }
+    out
+}
+
+fn esc_pdf_str(s: str) -> str {
+    let out = ""
+    let b: [u8] = s
+    for ch in b {
+        match ch {
+            40u8 => out.push("\\(")
+            41u8 => out.push("\\)")
+            92u8 => out.push("\\\\")
+            10u8 | 13u8 => out.push(" ")
+            _ => {
+                if ch >= 32u8 && ch < 127u8 {
+                    out.push_byte(ch)
+                } else {
+                    out.push("?")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Renders a bounded rectangle `[1..rows, 1..cols]` of sheet `sheet_idx` as standalone SVG 1.1.
+pub fn export_sheet_svg(book: WorkbookState, sheet_idx: u32, max_rows: u32, max_cols: u32) -> str {
+    let rows = if max_rows == 0u32 { 1u32 } else if max_rows > 200u32 { 200u32 } else { max_rows }
+    let cols = if max_cols == 0u32 { 1u32 } else if max_cols > 52u32 { 52u32 } else { max_cols }
+    let cw: u32 = 88u32
+    let rh: u32 = 24u32
+    let hdr_w: u32 = 44u32
+    let hdr_h: u32 = 24u32
+    let total_w = hdr_w + cols * cw
+    let total_h = hdr_h + rows * rh
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${total_w}\" height=\"${total_h}\" viewBox=\"0 0 ${total_w} ${total_h}\">"
+    out.push("<rect width=\"${total_w}\" height=\"${total_h}\" fill=\"#ffffff\"/>")
+    // Header bands
+    out.push("<rect x=\"0\" y=\"0\" width=\"${total_w}\" height=\"${hdr_h}\" fill=\"#f3f4f6\"/>")
+    out.push("<rect x=\"0\" y=\"0\" width=\"${hdr_w}\" height=\"${total_h}\" fill=\"#f3f4f6\"/>")
+    // Column headers & vertical gridlines
+    for c in 1u32..(cols + 1u32) {
+        let x = hdr_w + (c - 1u32) * cw
+        out.push("<line x1=\"${x}\" y1=\"0\" x2=\"${x}\" y2=\"${total_h}\" stroke=\"#d1d5db\" stroke-width=\"1\"/>")
+        let label = calc_value.col_to_letters(c)
+        let tx = x + cw / 2u32
+        out.push("<text x=\"${tx}\" y=\"16\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#374151\" text-anchor=\"middle\">${label}</text>")
+    }
+    // Row headers, horizontal gridlines, and cell values
+    for r in 1u32..(rows + 1u32) {
+        let y = hdr_h + (r - 1u32) * rh
+        out.push("<line x1=\"0\" y1=\"${y}\" x2=\"${total_w}\" y2=\"${y}\" stroke=\"#d1d5db\" stroke-width=\"1\"/>")
+        out.push("<text x=\"22\" y=\"${y + 16u32}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#374151\" text-anchor=\"middle\">${r}</text>")
+        for c in 1u32..(cols + 1u32) {
+            let v = book.eng.get_value(sheet_idx, r, c)
+            if !v.is_empty() {
+                let x = hdr_w + (c - 1u32) * cw
+                let txt = esc_xml(format_cell_short(v))
+                match v {
+                    .Number { .. } => {
+                        out.push("<text x=\"${x + cw - 6u32}\" y=\"${y + 16u32}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#111827\" text-anchor=\"end\">${txt}</text>")
+                    }
+                    .Error { .. } => {
+                        out.push("<text x=\"${x + 6u32}\" y=\"${y + 16u32}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#b91c1c\">${txt}</text>")
+                    }
+                    _ => {
+                        out.push("<text x=\"${x + 6u32}\" y=\"${y + 16u32}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#111827\">${txt}</text>")
+                    }
+                }
+            }
+        }
+    }
+    out.push("<rect x=\"0\" y=\"0\" width=\"${total_w}\" height=\"${total_h}\" fill=\"none\" stroke=\"#9ca3af\" stroke-width=\"1\"/>")
+    out.push("</svg>")
+    out
+}
+
+/// Renders a bounded single-page table of sheet `sheet_idx` as a valid PDF 1.4 document.
+pub fn export_sheet_pdf(book: WorkbookState, sheet_idx: u32, max_rows: u32, max_cols: u32) -> Vec<u8> {
+    let rows = if max_rows == 0u32 { 1u32 } else if max_rows > 60u32 { 60u32 } else { max_rows }
+    let cols = if max_cols == 0u32 { 1u32 } else if max_cols > 10u32 { 10u32 } else { max_cols }
+    let page_w: u32 = 612u32
+    let page_h: u32 = 792u32
+    let cw: u32 = 52u32
+    let rh: u32 = 16u32
+    let margin_x: u32 = 36u32
+    let top_y: u32 = 740u32
+    let sname = if sheet_idx.to_u64() < book.doc.sheets.len() { book.doc.sheets[sheet_idx.to_u64()].name.clone() } else { "Sheet" }
+
+    let stream = "0.2 w\nBT /F1 11 Tf ${margin_x} ${top_y + 20u32} Td (${esc_pdf_str(book.name)} - ${esc_pdf_str(sname)}) Tj ET\n"
+    for r in 0u32..rows {
+        let y = top_y - (r + 1u32) * rh
+        for c in 0u32..cols {
+            let x = margin_x + c * cw
+            stream.push("${x} ${y} ${cw} ${rh} re S\n")
+            let v = book.eng.get_value(sheet_idx, r + 1u32, c + 1u32)
+            if !v.is_empty() {
+                let txt = esc_pdf_str(format_cell_short(v))
+                stream.push("BT /F1 8 Tf ${x + 3u32} ${y + 4u32} Td (${txt}) Tj ET\n")
+            }
+        }
+    }
+    let sb: [u8] = stream
+    let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+    let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${page_w} ${page_h}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+    let obj4 = "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+    let obj5 = "5 0 obj\n<< /Length ${sb.len} >>\nstream\n${stream}endstream\nendobj\n"
+
+    let out = "%PDF-1.4\n"
+    let offsets: Vec<u64> = [0u64]
+    let objs: Vec<str> = [obj1, obj2, obj3, obj4, obj5]
+    for o in objs {
+        let ob: [u8] = out
+        offsets.push(ob.len)
+        out.push(o)
+    }
+    let cur_b: [u8] = out
+    let xref_off = cur_b.len
+    out.push("xref\n0 6\n0000000000 65535 f \n")
+    for i in 1u64..6u64 {
+        out.push("${pad10(offsets[i])} 00000 n \n")
+    }
+    out.push("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref_off}\n%%EOF\n")
+    let out_b: [u8] = out
+    let vec: Vec<u8> = Vec.with_capacity<u8>(out_b.len)
+    for b in out_b { vec.push(b) }
+    vec
+}
+
+fn pad10(n: u64) -> str {
+    let s = "${n}"
+    let sb: [u8] = s
+    let out = ""
+    let k = sb.len
+    while k < 10u64 {
+        out.push("0")
+        k += 1u64
+    }
+    out.push(s)
+    out
+}
+
+fn format_cell_short(v: calc_value.CellValue) -> str {
+    match v {
+        .Empty | .Missing => ""
+        .Number { v: x } => "${x}"
+        .Text { s } => s.clone()
+        .Bool { b } => if b { "TRUE" } else { "FALSE" }
+        .Error { e } => e.spelling()
+        .NotModeled { .. } => "#CALC!"
+        .Array { .. } => "#ARRAY"
+        .Ref { .. } => "#REF!"
+    }
+}

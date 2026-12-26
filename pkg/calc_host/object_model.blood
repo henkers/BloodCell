@@ -1,0 +1,269 @@
+namespace calc_host
+
+// Excel Object Model handle arena over `WorkbookState`:
+// Handle 0 is `Application`, with `book` active.
+// Covers `Application`, `Workbooks`, `Workbook`, `Worksheets`, `Worksheet`,
+// `Range`, `Names`, `Tables`, `Shapes`, `Charts`, `Font`, `Interior`.
+
+pub const OM_GET: i32 = 0i32
+pub const OM_PUT: i32 = 1i32
+pub const OM_CALL: i32 = 2i32
+
+fn alloc_om(mut book: WorkbookState, move obj: OmObject) -> OmResult {
+    let cls = obj.class_name()
+    let id = book.om_next_id
+    book.om_next_id += 1u64
+    book.om_objects.insert(id, move obj)
+    .Obj { handle: id, class_name: cls }
+}
+
+pub fn om_class(book: WorkbookState, handle: u64) -> Result<str, HostError> {
+    if handle == 0u64 { return .Ok("Application") }
+    let .Some(o) = book.om_objects.get_cloned(handle) else { return .Err(.InvalidObject) }
+    .Ok(o.class_name())
+}
+
+pub fn om_release(mut book: WorkbookState, handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    book.om_objects.remove(handle) is .Some(_)
+}
+
+fn arg_str(args: [calc_value.CellValue], idx: u64) -> Option<str> {
+    if idx >= args.len { return .None }
+    match args[idx] {
+        .Text { s } => .Some(s.clone())
+        .Number { v } => .Some("${v}")
+        _ => .None
+    }
+}
+
+fn arg_u32(args: [calc_value.CellValue], idx: u64) -> Option<u32> {
+    if idx >= args.len { return .None }
+    match args[idx] {
+        .Number { v } => if v >= 0.0 && v.is_finite() { .Some(v.to_u32()) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn om_member(
+    mut book: WorkbookState,
+    handle: u64,
+    member: str,
+    how: i32,
+    args: [calc_value.CellValue],
+) -> Result<OmResult, HostError> {
+    let obj = if handle == 0u64 {
+        OmObject.Application
+    } else {
+        book.om_objects.get_cloned(handle) ?? { return .Err(.InvalidObject) }
+    }
+    let m = calc_value.ascii_upper(member)
+    match obj {
+        .Application => match m {
+            "NAME" => .Ok(.Val { value: calc_value.val_text("DNA Calc (BloodCell)") })
+            "VERSION" => .Ok(.Val { value: calc_value.val_text("16.0") })
+            "ACTIVEWORKBOOK" => .Ok(alloc_om(mut book, .Workbook { book_id: book.id }))
+            "WORKBOOKS" => .Ok(alloc_om(mut book, .Workbooks))
+            "ACTIVESHEET" => .Ok(alloc_om(mut book, .Worksheet { book_id: book.id, sheet: book.active_sheet }))
+            "WORKSHEETS" | "SHEETS" => .Ok(alloc_om(mut book, .Worksheets { book_id: book.id }))
+            "RANGE" | "CELLS" => {
+                if arg_str(args, 0u64) is .Some(addr) {
+                    let a = resolve_area(mut book, addr, false)?
+                    .Ok(alloc_om(mut book, .Range { book_id: book.id, sheet: a.sheet().id, top: a.top(), left: a.left(), bottom: a.bottom(), right: a.right() }))
+                } else {
+                    .Err(.InvalidAddress)
+                }
+            }
+            "CALCULATE" => {
+                calculate(mut book, false)
+                .Ok(.Val { value: .Empty })
+            }
+            _ => .Err(.InvalidMember)
+        }
+        .Workbooks => match m {
+            "COUNT" => .Ok(.Val { value: calc_value.val_num(1.0) })
+            "ITEM" => .Ok(alloc_om(mut book, .Workbook { book_id: book.id }))
+            _ => .Err(.InvalidMember)
+        }
+        .Workbook { book_id } => match m {
+            "NAME" => .Ok(.Val { value: calc_value.val_text(book.name.clone()) })
+            "FULLNAME" => .Ok(.Val { value: calc_value.val_text(if book.path.is_empty() { book.name.clone() } else { book.path.clone() }) })
+            "WORKSHEETS" | "SHEETS" => .Ok(alloc_om(mut book, .Worksheets { book_id }))
+            "ACTIVESHEET" => .Ok(alloc_om(mut book, .Worksheet { book_id, sheet: book.active_sheet }))
+            "NAMES" => .Ok(alloc_om(mut book, .Names { book_id }))
+            "DATE1904" => .Ok(.Val { value: calc_value.val_bool(book.eng.host.env.date_sys is .System1904) })
+            "HASVBAPROJECT" => .Ok(.Val { value: calc_value.val_bool(book.doc.vba.has_vba) })
+            "SAVE" => {
+                let _ = book_save_bytes(mut book)?
+                .Ok(.Val { value: calc_value.val_bool(true) })
+            }
+            _ => .Err(.InvalidMember)
+        }
+        .Worksheets { book_id } => match m {
+            "COUNT" => .Ok(.Val { value: calc_value.val_num(book.eng.host.sheets.len().to_f64()) })
+            "ITEM" => {
+                if arg_u32(args, 0u64) is .Some(idx1) {
+                    if idx1 >= 1u32 && idx1.to_u64() <= book.eng.host.sheets.len() {
+                        return .Ok(alloc_om(mut book, .Worksheet { book_id, sheet: idx1 - 1u32 }))
+                    }
+                    return .Err(.NoSuchSheet)
+                }
+                if arg_str(args, 0u64) is .Some(sn) {
+                    let .Some(sh) = book.eng.host.find_sheet(sn) else { return .Err(.NoSuchSheet) }
+                    return .Ok(alloc_om(mut book, .Worksheet { book_id, sheet: sh }))
+                }
+                .Err(.NoSuchSheet)
+            }
+            "ADD" => {
+                let base_n = book.eng.host.sheets.len() + 1u64
+                let sname = arg_str(args, 0u64) ?? "Sheet${base_n}"
+                let sh = book.eng.ensure_sheet(sname)
+                .Ok(alloc_om(mut book, .Worksheet { book_id, sheet: sh }))
+            }
+            _ => .Err(.InvalidMember)
+        }
+        .Worksheet { book_id, sheet } => match m {
+            "NAME" => {
+                if how == OM_PUT {
+                    let new_nm = arg_str(args, 0u64) ?? { return .Err(.BadFormat) }
+                    if sheet.to_u64() < book.eng.host.sheets.len() {
+                        book.eng.host.sheets[sheet.to_u64()] = new_nm.clone()
+                    }
+                    if sheet.to_u64() < book.doc.sheets.len() {
+                        book.doc.sheets[sheet.to_u64()].name = new_nm.clone()
+                    }
+                    return .Ok(.Val { value: calc_value.val_text(new_nm) })
+                }
+                .Ok(.Val { value: calc_value.val_text(book.eng.host.sheet_name(sheet)) })
+            }
+            "INDEX" => .Ok(.Val { value: calc_value.val_num((sheet + 1u32).to_f64()) })
+            "RANGE" => {
+                let addr = arg_str(args, 0u64) ?? { return .Err(.InvalidAddress) }
+                let prev = book.active_sheet
+                book.active_sheet = sheet
+                let a = resolve_area(mut book, addr, false)
+                book.active_sheet = prev
+                let area = a?
+                .Ok(alloc_om(mut book, .Range { book_id, sheet: area.sheet().id, top: area.top(), left: area.left(), bottom: area.bottom(), right: area.right() }))
+            }
+            "CELLS" => {
+                let r = arg_u32(args, 0u64) ?? 1u32
+                let c = arg_u32(args, 1u64) ?? 1u32
+                if r == 0u32 || c == 0u32 || r > calc_value.MAX_ROWS || c > calc_value.MAX_COLUMNS {
+                    return .Err(.InvalidAddress)
+                }
+                .Ok(alloc_om(mut book, .Range { book_id, sheet, top: r, left: c, bottom: r, right: c }))
+            }
+            "ACTIVATE" => {
+                book.active_sheet = sheet
+                .Ok(.Val { value: .Empty })
+            }
+            "LISTOBJECTS" | "TABLES" => .Ok(alloc_om(mut book, .Tables { book_id, sheet }))
+            "SHAPES" => .Ok(alloc_om(mut book, .Shapes { book_id, sheet }))
+            "CHARTOBJECTS" | "CHARTS" => .Ok(alloc_om(mut book, .Charts { book_id, sheet }))
+            _ => .Err(.InvalidMember)
+        }
+        .Range { book_id, sheet, top, left, bottom, right } => match m {
+            "VALUE" | "VALUE2" => {
+                if how == OM_PUT && args.len > 0u64 {
+                    let v = args[0u64].clone()
+                    let key = calc_fml.pack_cell_key(sheet, top, left)
+                    book.eng.set_value(sheet, top, left, v.clone())
+                    book.origins.insert(key, .Entered)
+                    mark_dirty_origins(mut book)
+                    return .Ok(.Val { value: v })
+                }
+                if top == bottom && left == right {
+                    return .Ok(.Val { value: book.eng.get_value(sheet, top, left) })
+                }
+                let rows = bottom - top + 1u32
+                let cols = right - left + 1u32
+                let vals: Vec<calc_value.CellValue> = []
+                for r_off in 0u32..rows {
+                    for c_off in 0u32..cols {
+                        vals.push(book.eng.get_value(sheet, top + r_off, left + c_off))
+                    }
+                }
+                .Ok(.Table { values: vals, rows, cols })
+            }
+            "FORMULA" => {
+                let key = calc_fml.pack_cell_key(sheet, top, left)
+                if how == OM_PUT && arg_str(args, 0u64) is .Some(fx) {
+                    book.eng.set_formula(sheet, top, left, fx.clone())
+                    book.origins.insert(key, .OutOfDate)
+                    mark_dirty_origins(mut book)
+                    return .Ok(.Val { value: calc_value.val_text(fx) })
+                }
+                .Ok(.Val { value: calc_value.val_text(book.eng.get_formula(sheet, top, left) ?? "") })
+            }
+            "ADDRESS" => {
+                let a1 = calc_value.format_a1(top, left)
+                let txt = if top == bottom && left == right { a1 } else { "${a1}:${calc_value.format_a1(bottom, right)}" }
+                .Ok(.Val { value: calc_value.val_text(txt) })
+            }
+            "ROW" => .Ok(.Val { value: calc_value.val_num(top.to_f64()) })
+            "COLUMN" => .Ok(.Val { value: calc_value.val_num(left.to_f64()) })
+            "ROWS" => .Ok(.Val { value: calc_value.val_num((bottom - top + 1u32).to_f64()) })
+            "COLUMNS" => .Ok(.Val { value: calc_value.val_num((right - left + 1u32).to_f64()) })
+            "FONT" => .Ok(alloc_om(mut book, .Font { book_id, sheet, top, left, bottom, right }))
+            "INTERIOR" => .Ok(alloc_om(mut book, .Interior { book_id, sheet, top, left, bottom, right }))
+            _ => .Err(.InvalidMember)
+        }
+        .Names { .. } => match m {
+            "COUNT" => .Ok(.Val { value: calc_value.val_num(book.eng.host.names.len().to_f64()) })
+            "ADD" => {
+                let nm = arg_str(args, 0u64) ?? { return .Err(.BadFormat) }
+                let fx = arg_str(args, 1u64) ?? ""
+                book.eng.set_name(nm, fx)
+                .Ok(.Val { value: calc_value.val_bool(true) })
+            }
+            _ => .Err(.InvalidMember)
+        }
+        .Tables { sheet, .. } => match m {
+            "COUNT" => {
+                let n: u64 = if sheet.to_u64() < book.doc.sheets.len() { book.doc.sheets[sheet.to_u64()].tables.len() } else { 0u64 }
+                .Ok(.Val { value: calc_value.val_num(n.to_f64()) })
+            }
+            _ => .Err(.InvalidMember)
+        }
+        .Shapes { sheet, .. } => match m {
+            "COUNT" => {
+                let n: u64 = if sheet.to_u64() < book.doc.sheets.len() { book.doc.sheets[sheet.to_u64()].drawings.len() } else { 0u64 }
+                .Ok(.Val { value: calc_value.val_num(n.to_f64()) })
+            }
+            _ => .Err(.InvalidMember)
+        }
+        .Charts { sheet, .. } => match m {
+            "COUNT" => {
+                let n: u64 = 0u64
+                for ch in book.charts { if ch.sheet == sheet { n += 1u64 } }
+                .Ok(.Val { value: calc_value.val_num(n.to_f64()) })
+            }
+            _ => .Err(.InvalidMember)
+        }
+        .Font { sheet, top, left, .. } => match m {
+            "BOLD" => {
+                let key = calc_fml.pack_cell_key(sheet, top, left)
+                if how == OM_PUT && args.len > 0u64 {
+                    if args[0u64] is .Bool { b } {
+                        book.font_bold.insert(key, b)
+                        return .Ok(.Val { value: calc_value.val_bool(b) })
+                    }
+                }
+                .Ok(.Val { value: calc_value.val_bool(book.font_bold.get_cloned(key) ?? false) })
+            }
+            _ => .Err(.InvalidMember)
+        }
+        .Interior { sheet, top, left, .. } => match m {
+            "COLOR" => {
+                let key = calc_fml.pack_cell_key(sheet, top, left)
+                if how == OM_PUT && arg_u32(args, 0u64) is .Some(rgb) {
+                    book.fill_color.insert(key, rgb)
+                    return .Ok(.Val { value: calc_value.val_num(rgb.to_f64()) })
+                }
+                .Ok(.Val { value: calc_value.val_num((book.fill_color.get_cloned(key) ?? 0xFFFFFFu32).to_f64()) })
+            }
+            _ => .Err(.InvalidMember)
+        }
+    }
+}

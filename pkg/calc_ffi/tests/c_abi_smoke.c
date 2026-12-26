@@ -1,4 +1,4 @@
-#include "dnacalc_formulas.h"
+#include "dnacalc.h"
 
 #include <assert.h>
 #include <math.h>
@@ -98,6 +98,65 @@ int main(void) {
     assert(dna_call(e, ufn, &uarg, 1, &ans) == DNA_OK && ans->cells[0].as.number == 42.0);
     dna_free(ans);
 
+    /* Layer 3: allow_macros, workbook new/enter/calc/get/why/formula/steps/part/save_bytes/open_bytes/OM */
+    assert(dna_allow_macros(e, DNA_MACROS_GUARDED) == DNA_OK);
+    dna_workbook *wb = NULL;
+    assert(dna_workbook_new(e, &wb) == DNA_OK);
+    assert(dna_allow_macros(e, DNA_MACROS_OFF) == DNA_REFUSED);
+
+    dna_char ten[8], b1[8], b1f[32];
+    dna_from_utf8("10", ten, 8, NULL);
+    dna_from_utf8("B1", b1, 8, NULL);
+    dna_from_utf8("=A1*4+2", b1f, 32, NULL);
+    assert(dna_enter(wb, a1, ten) == DNA_OK);
+    assert(dna_enter(wb, b1, b1f) == DNA_OK);
+    assert(dna_get(wb, b1, &ans) == DNA_OK && ans->cells[0].state == DNA_OUT_OF_DATE);
+    dna_free(ans);
+    assert(dna_calculate(wb, 0) == DNA_OK);
+    assert(dna_get(wb, b1, &ans) == DNA_OK && ans->cells[0].state == DNA_CALCULATED && ans->cells[0].as.number == 42.0);
+    dna_free(ans);
+    assert(dna_why(wb, b1, &ans) == DNA_OK);
+    dna_free(ans);
+    assert(dna_workbook_formula(wb, b1, &ans) == DNA_OK && ans->cells[0].kind == DNA_TEXT);
+    dna_free(ans);
+    assert(dna_workbook_steps(wb, b1, &ans) == DNA_OK && ans->rows >= 2);
+    dna_free(ans);
+    assert(dna_workbook_part(wb, b1, 1, 4, &ans) == DNA_OK && ans->cells[0].as.number == 40.0);
+    dna_free(ans);
+
+    /* Save bytes -> open bytes roundtrip preserves DNA_FROM_FILE */
+    const uint8_t *xlsx_bytes = NULL; size_t xlsx_len = 0;
+    assert(dna_workbook_save_bytes(wb, &xlsx_bytes, &xlsx_len) == DNA_OK && xlsx_len > 100);
+    dna_char sname[16]; dna_from_utf8("rt.xlsx", sname, 16, NULL);
+    dna_workbook *wb2 = NULL;
+    assert(dna_workbook_open_bytes(e, sname, xlsx_bytes, xlsx_len, &wb2) == DNA_OK);
+    assert(dna_get(wb2, b1, &ans) == DNA_OK && ans->cells[0].state == DNA_FROM_FILE && ans->cells[0].as.number == 42.0);
+    dna_free(ans);
+    dna_workbook_close(wb2);
+
+    /* Object Model: Application(0) -> ActiveSheet -> Range("B1") -> Value */
+    assert(dna_class(wb, 0, &ans) == DNA_OK && ans->cells[0].kind == DNA_TEXT);
+    dna_to_utf8(ans->cells[0].as.text, ans->cells[0].length, u8, 32, NULL);
+    assert(strcmp(u8, "Application") == 0);
+    dna_free(ans);
+    dna_char m_ws[16], m_rg[16], m_val[16];
+    dna_from_utf8("ActiveSheet", m_ws, 16, NULL);
+    dna_from_utf8("Range", m_rg, 16, NULL);
+    dna_from_utf8("Value", m_val, 16, NULL);
+    assert(dna_member(wb, 0, m_ws, DNA_GET, NULL, 0, &ans) == DNA_OK && ans->cells[0].kind == DNA_OBJECT);
+    uint64_t ws_h = ans->cells[0].as.object;
+    dna_free(ans);
+    dna_value rg_arg; memset(&rg_arg, 0, sizeof(rg_arg));
+    rg_arg.kind = DNA_TEXT; rg_arg.length = 2; rg_arg.as.text = b1;
+    assert(dna_member(wb, ws_h, m_rg, DNA_GET, &rg_arg, 1, &ans) == DNA_OK && ans->cells[0].kind == DNA_OBJECT);
+    uint64_t rg_h = ans->cells[0].as.object;
+    dna_free(ans);
+    assert(dna_member(wb, rg_h, m_val, DNA_GET, NULL, 0, &ans) == DNA_OK && ans->cells[0].as.number == 42.0);
+    dna_free(ans);
+    dna_release(wb, rg_h);
+    dna_release(wb, ws_h);
+    dna_workbook_close(wb);
+
     /* Cross-thread owner enforcement -> DNA_WRONG_THREAD */
     pthread_t th; void *res = NULL;
     assert(pthread_create(&th, NULL, wrong_thread_fn, e) == 0);
@@ -105,6 +164,6 @@ int main(void) {
     assert((int)(intptr_t)res == DNA_WRONG_THREAD);
 
     dna_engine_free(e);
-    printf("c_abi_smoke: ALL PASSED\n");
+    printf("c_abi_smoke: ALL L1+L2+L3 PASSED\n");
     return 0;
 }

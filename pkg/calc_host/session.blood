@@ -1,0 +1,578 @@
+namespace calc_host
+
+// Multi-workbook HostSession managing `WorkbookDoc` <-> `WorkbookEngine` sync,
+// cell provenance (`Entered`, `Calculated`, `FromFile`, `OutOfDate`, `Unsupported`),
+// refusal reasons (`why`), undo/redo stack, metadata (tables/cond-fmts/pivots/charts),
+// macro security policy (`MacroSecurity` + MOTW), and sandboxed file-reader cache.
+
+@derive(Copy, Eq, Show)
+pub enum HostError {
+    NoSuchWorkbook
+    NoSuchSheet
+    InvalidAddress
+    BadFormat
+    DocFailed
+    MacroBlocked
+    Unsupported
+    BudgetExceeded
+    NotFound
+    AlreadyInitialized
+    InvalidObject
+    InvalidMember
+}
+
+@derive(Eq, Show)
+pub struct EditAction {
+    pub sheet: u32
+    pub row: u32
+    pub col: u32
+    pub old_val: calc_value.CellValue
+    pub old_formula: str
+    pub old_origin: calc_doc.CellOrigin
+    pub new_val: calc_value.CellValue
+    pub new_formula: str
+    pub new_origin: calc_doc.CellOrigin
+}
+
+@derive(Eq, Show)
+pub struct CondFmtRule {
+    pub sheet: u32
+    pub area_ref: str
+    pub kind: str
+    pub formula: str
+    pub color_rgb: u32
+}
+
+@derive(Eq, Show)
+pub struct PivotMeta {
+    pub name: str
+    pub source_ref: str
+    pub target_ref: str
+}
+
+@derive(Eq, Show)
+pub struct ChartMeta {
+    pub name: str
+    pub sheet: u32
+    pub chart_type: str
+    pub source_ref: str
+}
+
+@derive(Eq, Show)
+pub enum OmObject {
+    Application
+    Workbooks
+    Workbook { book_id: u64 }
+    Worksheets { book_id: u64 }
+    Worksheet { book_id: u64, sheet: u32 }
+    Range { book_id: u64, sheet: u32, top: u32, left: u32, bottom: u32, right: u32 }
+    Names { book_id: u64 }
+    Tables { book_id: u64, sheet: u32 }
+    Shapes { book_id: u64, sheet: u32 }
+    Charts { book_id: u64, sheet: u32 }
+    Font { book_id: u64, sheet: u32, top: u32, left: u32, bottom: u32, right: u32 }
+    Interior { book_id: u64, sheet: u32, top: u32, left: u32, bottom: u32, right: u32 }
+}
+
+pub fn OmObject.class_name(o: OmObject) -> str {
+    match o {
+        .Application => "Application"
+        .Workbooks => "Workbooks"
+        .Workbook { .. } => "Workbook"
+        .Worksheets { .. } => "Worksheets"
+        .Worksheet { .. } => "Worksheet"
+        .Range { .. } => "Range"
+        .Names { .. } => "Names"
+        .Tables { .. } => "Tables"
+        .Shapes { .. } => "Shapes"
+        .Charts { .. } => "Charts"
+        .Font { .. } => "Font"
+        .Interior { .. } => "Interior"
+    }
+}
+
+@derive(Eq, Show)
+pub enum OmResult {
+    Val { value: calc_value.CellValue }
+    Obj { handle: u64, class_name: str }
+    Table { values: Vec<calc_value.CellValue>, rows: u32, cols: u32 }
+}
+
+pub struct WorkbookState {
+    pub id: u64
+    pub name: str
+    pub path: str
+    pub doc: calc_doc.WorkbookDoc
+    pub eng: calc_engine.WorkbookEngine
+    pub origins: Map<u64, calc_doc.CellOrigin>
+    pub why_map: Map<u64, str>
+    pub num_fmts: Map<u64, str>
+    pub undo: Vec<EditAction>
+    pub redo: Vec<EditAction>
+    pub cond_fmts: Vec<CondFmtRule>
+    pub pivots: Vec<PivotMeta>
+    pub charts: Vec<ChartMeta>
+    pub macro_effective: calc_security.MacroSecurity
+    pub motw: calc_security.MarkOfTheWeb
+    pub active_sheet: u32
+    pub last_saved: Vec<u8>
+    pub font_bold: Map<u64, bool>
+    pub fill_color: Map<u64, u32>
+    pub om_next_id: u64
+    pub om_objects: Map<u64, OmObject>
+}
+
+pub struct HostSession {
+    pub macro_policy: calc_security.MacroSecurity
+    pub budgets: calc_security.LoadBudgets
+    pub has_opened_book: bool
+    pub books: Map<u64, WorkbookState>
+    pub next_book_id: u64
+    pub sandbox_files: Map<str, Vec<u8>>
+    pub last_error: str
+}
+
+pub fn HostSession.new() -> HostSession {
+    HostSession {
+        macro_policy: .Off,
+        budgets: calc_security.LoadBudgets.default(),
+        has_opened_book: false,
+        books: Map.new<u64, WorkbookState>(),
+        next_book_id: 1u64,
+        sandbox_files: Map.new<str, Vec<u8>>(),
+        last_error: "",
+    }
+}
+
+/// Sets host macro policy. Per `dnacalc.h`, must be called before opening the first workbook.
+pub fn allow_macros(mut s: HostSession, level: u32) -> Result<bool, HostError> {
+    if s.has_opened_book {
+        s.last_error = "macro policy must be set before opening the first workbook"
+        return .Err(.AlreadyInitialized)
+    }
+    match level {
+        0u32 => s.macro_policy = .Off
+        1u32 => s.macro_policy = .Guarded
+        2u32 => s.macro_policy = .Unguarded
+        _ => {
+            s.last_error = "unknown macro security level"
+            return .Err(.BadFormat)
+        }
+    }
+    .Ok(true)
+}
+
+pub fn give_sandbox_file(mut s: HostSession, path: str, move bytes: Vec<u8>) {
+    let key = calc_security.normalize_mac_path(path)
+    s.sandbox_files.insert(key, move bytes)
+}
+
+pub fn read_sandbox_file(s: HostSession, path: str) -> Option<Vec<u8>> {
+    let key = calc_security.normalize_mac_path(path)
+    s.sandbox_files.get_cloned(key)
+}
+
+fn build_workbook_state(id: u64, name: str, path: str, move doc: calc_doc.WorkbookDoc, policy: calc_security.MacroSecurity, move motw: calc_security.MarkOfTheWeb) -> WorkbookState {
+    let eng = calc_engine.WorkbookEngine.new()
+    eng.host.env.date_sys = doc.date_sys
+    let origins = Map.new<u64, calc_doc.CellOrigin>()
+    let why_map = Map.new<u64, str>()
+    let num_fmts = Map.new<u64, str>()
+    let effective = calc_security.effective_macro_policy(policy, doc.vba.has_vba, motw.clone())
+
+    // Register sheets and load cell contents into the calculation engine.
+    eng.host.sheets.clear()
+    for si in 0u64..doc.sheets.len() {
+        let sh_id = eng.ensure_sheet(doc.sheets[si].name.clone())
+        for cell in doc.sheets[si].cells {
+            let key = calc_fml.pack_cell_key(sh_id, cell.row, cell.col)
+            if !cell.num_fmt.is_empty() && cell.num_fmt != "General" {
+                num_fmts.insert(key, cell.num_fmt.clone())
+            }
+            if !cell.formula.is_empty() {
+                eng.set_formula(sh_id, cell.row, cell.col, cell.formula.clone())
+                // Keep file's cached result marked FromFile until recalculated.
+                if !cell.value.is_empty() {
+                    eng.host.set_cell(sh_id, cell.row, cell.col, cell.value.clone())
+                    origins.insert(key, .FromFile)
+                } else {
+                    origins.insert(key, .OutOfDate)
+                }
+            } else {
+                eng.set_value(sh_id, cell.row, cell.col, cell.value.clone())
+                origins.insert(key, .Entered)
+            }
+        }
+    }
+    if doc.sheets.len() == 0u64 {
+        let _ = eng.ensure_sheet("Sheet1")
+    }
+    for dn in doc.defined_names {
+        eng.set_name(dn.name.clone(), dn.formula.clone())
+    }
+    let om_objects = Map.new<u64, OmObject>()
+    om_objects.insert(0u64, .Application)
+    WorkbookState {
+        id,
+        name: name.clone(),
+        path: path.clone(),
+        doc,
+        eng,
+        origins,
+        why_map,
+        num_fmts,
+        undo: [],
+        redo: [],
+        cond_fmts: [],
+        pivots: [],
+        charts: [],
+        macro_effective: effective,
+        motw,
+        active_sheet: 0u32,
+        last_saved: [],
+        font_bold: Map.new<u64, bool>(),
+        fill_color: Map.new<u64, u32>(),
+        om_next_id: 1u64,
+        om_objects,
+    }
+}
+
+pub fn book_new(mut s: HostSession) -> u64 {
+    s.has_opened_book = true
+    let id = s.next_book_id
+    s.next_book_id += 1u64
+    let doc = calc_doc.WorkbookDoc.new()
+    let st = build_workbook_state(id, "Book${id}.xlsx", "", move doc, s.macro_policy, .None)
+    s.books.insert(id, st)
+    id
+}
+
+fn lower_ext(name: str) -> str {
+    let b: [u8] = name
+    let dot: i64 = -1i64
+    for i in 0u64..b.len {
+        if b[i] == 46u8 { dot = i.to_i64() }
+    }
+    if dot < 0i64 || dot.to_u64() + 1u64 >= b.len { return "" }
+    let out = ""
+    for i in (dot.to_u64() + 1u64)..b.len {
+        let ch = b[i]
+        out.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+    }
+    out
+}
+
+pub fn book_open_bytes(mut s: HostSession, name: str, data: [u8], move motw: calc_security.MarkOfTheWeb) -> Result<u64, HostError> {
+    s.has_opened_book = true
+    let ext = lower_ext(name)
+    let doc_res: Result<calc_doc.WorkbookDoc, calc_doc.DocError> = match ext {
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" => calc_doc.read_xlsx(data, s.budgets)
+        "xlsb" => calc_doc.read_xlsb_bytes(data, s.budgets)
+        "xls" | "xla" | "xlt" => calc_doc.read_xls_bytes(data, s.budgets)
+        "csv" => {
+            let txt = (try std.text.from_utf8_slice(data)).ok() ?? { return .Err(.BadFormat) }
+            .Ok(calc_doc.read_delimited(txt, 44u8))
+        }
+        "tsv" => {
+            let txt = (try std.text.from_utf8_slice(data)).ok() ?? { return .Err(.BadFormat) }
+            .Ok(calc_doc.read_delimited(txt, 9u8))
+        }
+        _ => {
+            // Sniff magic bytes: OLE2 CFB vs ZIP
+            if data.len >= 4u64 && data[0u64] == 0xD0u8 && data[1u64] == 0xCFu8 {
+                calc_doc.read_xls_bytes(data, s.budgets)
+            } else if data.len >= 2u64 && data[0u64] == 0x50u8 && data[1u64] == 0x4Bu8 {
+                calc_doc.read_xlsx(data, s.budgets)
+            } else {
+                .Err(.UnsupportedFormat)
+            }
+        }
+    }
+    let doc = match doc_res {
+        .Ok(d) => d
+        .Err(e) => {
+            s.last_error = "document load failed: ${e}"
+            return .Err(.DocFailed)
+        }
+    }
+    let id = s.next_book_id
+    s.next_book_id += 1u64
+    let st = build_workbook_state(id, name.clone(), "", move doc, s.macro_policy, move motw)
+    s.books.insert(id, st)
+    .Ok(id)
+}
+
+pub fn book_close(mut s: HostSession, book_id: u64) -> bool {
+    s.books.remove(book_id) is .Some(_)
+}
+
+/// Syncs engine state back into `book.doc` and serializes to `.xlsx` bytes.
+pub fn book_save_bytes(mut book: WorkbookState) -> Result<Vec<u8>, HostError> {
+    let out_doc = calc_doc.WorkbookDoc {
+        date_sys: book.eng.host.env.date_sys,
+        sheets: [],
+        defined_names: [],
+        num_fmts: book.doc.num_fmts.clone(),
+        vba: book.doc.vba.clone(),
+        format_tag: "xlsx",
+        encrypted: false,
+        spin_count: 0u64,
+        warnings: book.doc.warnings.clone(),
+    }
+    for si in 0u64..book.eng.host.sheets.len() {
+        let sname = book.eng.host.sheets[si].clone()
+        let sh = calc_doc.SheetDoc.new(sname, (si + 1u64).to_u32())
+        if si < book.doc.sheets.len() {
+            sh.merged = book.doc.sheets[si].merged.clone()
+            sh.drawings = book.doc.sheets[si].drawings.clone()
+            sh.tables = book.doc.sheets[si].tables.clone()
+        }
+        let sid_u32 = si.to_u32()
+        let seen = Set.new<u64>()
+        for key in book.eng.host.cells.keys() {
+            let (ks, kr, kc) = calc_fml.unpack_cell_key(key)
+            if ks == sid_u32 {
+                seen.insert(key)
+                let val = book.eng.host.get_cell(ks, kr, kc)
+                let fml = book.eng.host.formulas.get_cloned(key) ?? ""
+                if !val.is_empty() || !fml.is_empty() {
+                    let nf = book.num_fmts.get_cloned(key) ?? "General"
+                    let orig = book.origins.get_cloned(key) ?? .Entered
+                    sh.cells.push(calc_doc.CellDoc { row: kr, col: kc, value: val, formula: fml, num_fmt: nf, style_idx: 0u32, origin: orig })
+                }
+            }
+        }
+        for key in book.eng.host.formulas.keys() {
+            if !seen.contains(key) {
+                let (ks, kr, kc) = calc_fml.unpack_cell_key(key)
+                if ks == sid_u32 {
+                    let fml = book.eng.host.formulas.get_cloned(key) ?? ""
+                    let nf = book.num_fmts.get_cloned(key) ?? "General"
+                    let orig = book.origins.get_cloned(key) ?? .OutOfDate
+                    sh.cells.push(calc_doc.CellDoc { row: kr, col: kc, value: .Empty, formula: fml, num_fmt: nf, style_idx: 0u32, origin: orig })
+                }
+            }
+        }
+        out_doc.sheets.push(sh)
+    }
+    for nkey in book.eng.host.names.keys() {
+        let fml = book.eng.host.names.get_cloned(nkey) ?? ""
+        out_doc.defined_names.push(calc_doc.DefinedNameDoc { name: nkey.clone(), formula: fml })
+    }
+    let bytes = match calc_doc.write_xlsx(out_doc) {
+        .Ok(b) => b
+        .Err(_) => return .Err(.DocFailed)
+    }
+    book.last_saved = bytes.clone()
+    .Ok(bytes)
+}
+
+fn mark_dirty_origins(mut book: WorkbookState) {
+    for key in book.eng.dirty {
+        if book.eng.host.formulas.contains(key) {
+            book.origins.insert(key, .OutOfDate)
+        }
+    }
+}
+
+fn parse_entered_literal(text: str) -> calc_value.CellValue {
+    let t = text.trim()
+    if t.is_empty() { return .Empty }
+    let x = std.num.parse_f64(t) catch { _ => std.f64.NAN }
+    if x.is_finite() { return calc_value.val_num(x) }
+    if calc_value.ascii_eq_ci(t, "TRUE") { return calc_value.val_bool(true) }
+    if calc_value.ascii_eq_ci(t, "FALSE") { return calc_value.val_bool(false) }
+    if t.starts_with("#") {
+        if calc_value.ExcelError.from_spelling(t) is .Some(e) {
+            return .Error { e }
+        }
+    }
+    calc_value.val_text(text.clone())
+}
+
+/// Parses an address string into `(sheet_idx, top, left, bottom, right)`.
+pub fn resolve_area(mut book: WorkbookState, addr: str, create_sheet: bool) -> Result<calc_value.GridArea, HostError> {
+    let prev = book.eng.host.anchor
+    let sid = calc_value.SheetId.new(book.active_sheet)
+    if (try calc_value.CellKey.new(sid, 1u32, 1u32)).ok() is .Some(ak) {
+        book.eng.host.anchor = ak
+    }
+    let res = calc_fml.parse_address(mut book.eng.host, addr, create_sheet)
+    book.eng.host.anchor = prev
+    match res {
+        .Some(a) => .Ok(a)
+        .None => .Err(.InvalidAddress)
+    }
+}
+
+/// Enters text as typed (formula if leading `=`, else number/bool/error/text) and records undo state.
+pub fn enter_cell(mut book: WorkbookState, addr: str, text: str) -> Result<bool, HostError> {
+    let area = resolve_area(mut book, addr, true)?
+    let sh = area.sheet().id
+    let r = area.top()
+    let c = area.left()
+    let key = calc_fml.pack_cell_key(sh, r, c)
+    let old_val = book.eng.get_value(sh, r, c)
+    let old_fml = book.eng.get_formula(sh, r, c) ?? ""
+    let old_orig = book.origins.get_cloned(key) ?? .Entered
+    let _ = book.why_map.remove(key)
+
+    if text.starts_with("=") {
+        book.eng.set_formula(sh, r, c, text.clone())
+        book.origins.insert(key, .OutOfDate)
+        book.undo.push(EditAction {
+            sheet: sh, row: r, col: c,
+            old_val, old_formula: old_fml, old_origin: old_orig,
+            new_val: .Empty, new_formula: text.clone(), new_origin: .OutOfDate,
+        })
+    } else {
+        let v = parse_entered_literal(text)
+        book.eng.set_value(sh, r, c, v.clone())
+        book.origins.insert(key, .Entered)
+        book.undo.push(EditAction {
+            sheet: sh, row: r, col: c,
+            old_val, old_formula: old_fml, old_origin: old_orig,
+            new_val: v, new_formula: "", new_origin: .Entered,
+        })
+    }
+    book.redo.clear()
+    mark_dirty_origins(mut book)
+    .Ok(true)
+}
+
+/// Writes raw values untouched into a single cell or rectangular range.
+pub fn set_cells(mut book: WorkbookState, addr: str, vals: [calc_value.CellValue]) -> Result<bool, HostError> {
+    let area = resolve_area(mut book, addr, true)?
+    let sh = area.sheet().id
+    let rows = area.bottom() - area.top() + 1u32
+    let cols = area.right() - area.left() + 1u32
+    let idx: u64 = 0u64
+    for r_off in 0u32..rows {
+        for c_off in 0u32..cols {
+            if idx >= vals.len { return .Ok(true) }
+            let r = area.top() + r_off
+            let c = area.left() + c_off
+            let key = calc_fml.pack_cell_key(sh, r, c)
+            let v = vals[idx].clone()
+            book.eng.set_value(sh, r, c, v)
+            book.origins.insert(key, .Entered)
+            let _ = book.why_map.remove(key)
+            idx += 1u64
+        }
+    }
+    mark_dirty_origins(mut book)
+    .Ok(true)
+}
+
+/// Reads values and cell origin across an address (single cell or rectangle).
+pub fn get_cells(mut book: WorkbookState, addr: str) -> Result<(Vec<calc_value.CellValue>, u32, u32, calc_doc.CellOrigin), HostError> {
+    let area = resolve_area(mut book, addr, false)?
+    let sh = area.sheet().id
+    let rows = area.bottom() - area.top() + 1u32
+    let cols = area.right() - area.left() + 1u32
+    let total = rows.to_u64() * cols.to_u64()
+    if total > calc_value.GENERATED_CELL_LIMIT { return .Err(.BudgetExceeded) }
+    let out: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(total)
+    let first_orig: calc_doc.CellOrigin = .Entered
+    let first = true
+    for r_off in 0u32..rows {
+        for c_off in 0u32..cols {
+            let r = area.top() + r_off
+            let c = area.left() + c_off
+            let key = calc_fml.pack_cell_key(sh, r, c)
+            if first {
+                first_orig = book.origins.get_cloned(key) ?? .Entered
+                first = false
+            }
+            out.push(book.eng.get_value(sh, r, c))
+        }
+    }
+    .Ok((out, rows, cols, first_orig))
+}
+
+pub fn why_cell(mut book: WorkbookState, addr: str) -> Result<str, HostError> {
+    let area = resolve_area(mut book, addr, false)?
+    let key = calc_fml.pack_cell_key(area.sheet().id, area.top(), area.left())
+    .Ok(book.why_map.get_cloned(key) ?? "")
+}
+
+/// Recalculates dirty cells (or all formulas when `everything` is true) and updates provenance.
+pub fn calculate(mut book: WorkbookState, everything: bool) {
+    if everything {
+        for key in book.eng.host.formulas.keys() {
+            let dup = false
+            for d in book.eng.dirty { if d == key { dup = true; break } }
+            if !dup { book.eng.dirty.push(key) }
+        }
+    }
+    let to_check = book.eng.dirty.clone()
+    calc_engine.recalc(mut book.eng)
+    for key in to_check {
+        if book.eng.host.formulas.contains(key) {
+            let (sh, r, c) = calc_fml.unpack_cell_key(key)
+            let v = book.eng.get_value(sh, r, c)
+            if v is .NotModeled { nm } {
+                book.origins.insert(key, .Unsupported)
+                book.why_map.insert(key, "${nm.feature}: ${nm.detail}")
+            } else {
+                book.origins.insert(key, .Calculated)
+                let _ = book.why_map.remove(key)
+            }
+        }
+    }
+}
+
+pub fn undo_last(mut book: WorkbookState) -> bool {
+    let act = book.undo.pop() catch { _ => return false }
+    let key = calc_fml.pack_cell_key(act.sheet, act.row, act.col)
+    if !act.old_formula.is_empty() {
+        book.eng.set_formula(act.sheet, act.row, act.col, act.old_formula.clone())
+    } else {
+        book.eng.set_value(act.sheet, act.row, act.col, act.old_val.clone())
+    }
+    book.origins.insert(key, act.old_origin)
+    book.redo.push(act)
+    true
+}
+
+pub fn redo_last(mut book: WorkbookState) -> bool {
+    let act = book.redo.pop() catch { _ => return false }
+    let key = calc_fml.pack_cell_key(act.sheet, act.row, act.col)
+    if !act.new_formula.is_empty() {
+        book.eng.set_formula(act.sheet, act.row, act.col, act.new_formula.clone())
+    } else {
+        book.eng.set_value(act.sheet, act.row, act.col, act.new_val.clone())
+    }
+    book.origins.insert(key, act.new_origin)
+    book.undo.push(act)
+    true
+}
+
+pub fn book_formula_text(mut book: WorkbookState, addr: str) -> Result<str, HostError> {
+    let area = resolve_area(mut book, addr, false)?
+    .Ok(book.eng.get_formula(area.sheet().id, area.top(), area.left()) ?? "")
+}
+
+pub fn book_formula_steps(mut book: WorkbookState, addr: str) -> Result<Vec<calc_fml.EvalStep>, HostError> {
+    let area = resolve_area(mut book, addr, false)?
+    let f = book.eng.get_formula(area.sheet().id, area.top(), area.left()) ?? { return .Ok([]) }
+    let prev = book.eng.host.anchor
+    if (try calc_value.CellKey.new(area.sheet(), area.top(), area.left())).ok() is .Some(ak) {
+        book.eng.host.anchor = ak
+    }
+    let steps = calc_fml.formula_steps(mut book.eng.host, f)
+    book.eng.host.anchor = prev
+    .Ok(steps)
+}
+
+pub fn book_formula_part(mut book: WorkbookState, addr: str, start: u64, len: u64) -> Result<calc_value.CellValue, HostError> {
+    let area = resolve_area(mut book, addr, false)?
+    let f = book.eng.get_formula(area.sheet().id, area.top(), area.left()) ?? { return .Err(.NotFound) }
+    let prev = book.eng.host.anchor
+    if (try calc_value.CellKey.new(area.sheet(), area.top(), area.left())).ok() is .Some(ak) {
+        book.eng.host.anchor = ak
+    }
+    let v = calc_fml.formula_part(mut book.eng.host, f, start, len)
+    book.eng.host.anchor = prev
+    .Ok(v)
+}

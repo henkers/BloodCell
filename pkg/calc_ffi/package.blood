@@ -1,7 +1,8 @@
-/// `calc_ffi`: Layer 1 (`dnacalc_functions.h`) and Layer 2 (`dnacalc_formulas.h`) C ABI.
+/// `calc_ffi`: Complete Layer 1 (`dnacalc_functions.h`), Layer 2 (`dnacalc_formulas.h`),
+/// and Layer 3 (`dnacalc.h`) C ABI.
 /// Keeps all C pointers, `union` values, thread-owner checks, and `dna_table` arenas inside
 /// audited `c/dna_handles.c` while delegating all calculation, formula evaluation, Explorer,
-/// and UTF-8/UTF-16 logic to pure Blood (`calc_value`, `calc_syntax`, `calc_func`, `calc_fml`, `calc_engine`).
+/// workbook codecs, host provenance, and Excel Object Model dispatch to pure Blood.
 Package {
     name: "calc_ffi"
     src: "."
@@ -13,6 +14,9 @@ Package {
         Dep { name: "calc_func" }
         Dep { name: "calc_fml" }
         Dep { name: "calc_engine" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_doc" }
+        Dep { name: "calc_host" }
     ]
     ffi: Ffi {
         symbols: ["dna_*", "bc_c_dna_*", "bc_ffi_*", "bc_abi_*"]
