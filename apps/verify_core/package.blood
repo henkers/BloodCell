@@ -5,7 +5,7 @@ Package {
     name: "verify_core"
     src: "."
     entry: "verify_core.main"
-    caps: [.Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio]
     deps: [
         Dep { name: "calc_value" }
         Dep { name: "calc_soft87" }

@@ -1,35 +1,68 @@
 # BloodCell — DNA Calc in Blood
 
-**BloodCell** is a clean-sheet, MIT-licensed re-implementation of the **DNA Calc** Excel-compatible spreadsheet stack (`DnaCalc` + `CalcVBA` + `CalcForms`) written in [Blood](https://blood-lang.org) (`v0.0.23`). `CalcDb` is intentionally excluded (save for optional COM interop testing from CalcVBA).
+Clean-sheet, MIT-licensed re-implementation of the **DNA Calc** Excel-compatible spreadsheet ecosystem (`DnaCalc` + `CalcVBA` + `CalcForms`) written in **[Blood](https://blood-lang.org) `v0.0.23`**.
 
-## Goals & Principles
+- **Product name:** DNA Calc
+- **Port code name:** BloodCell
+- **Excluded scope:** `CalcDb` (per owner directive)
+- **Design baselines:** `DnaCalc` merged Mac PRs `#1`–`#5` (`250d7156`) and latest baseline review (`2026-12-25-baseline-review`, `C-01`–`C-35` & `PR-4A`).
 
-1. **Bit-exact Excel calculation core:** Pure-Blood `soft87` (AMD and Intel 80-bit IEEE-754 models), `crt_libm`, `crt_pow`, and `round15`, verified directly against Rust `DnaCalc` and `CalcFunc-Evidence`. Minor audited C shims are used only where Blood lacks inline assembly or OS ABI primitives (hardware x87 with `fnclex`, XLL variadic `Excel12`, native Win32/COM hooks).
-2. **Honesty rules:** Every unimplemented Excel function or platform branch returns a typed `NotModeled` refusal — never a stubbed or faked answer.
-3. **2026-12-25 Baseline Review hardened by construction:** Typed capabilities (`needs`/`fails`), zero `unsafe` outside local `ffi` packages, pre-materialization `u64` grid bounds, cycle-safe UI scenes, pure-Blood XML/ZIP/SVG/crypto, and trap-safe C ABI boundaries. See `docs/deviations/`.
-4. **Native Blood GPU UI & scaling:** Everything above `calc_skin` targets Blood's `pkg/ui` (native GPU desktop + `ui.web` WASM) and `pkg/tui`, with SoA layout storage, Fenwick-tree `O(log N)` row/col prefix sums, sparse tile culling, and zero-allocation frame rendering.
-5. **Blood-native CalcVBA:** Lossless VBA7 frontend, typed CFG OxIR with mandatory verification, 3-tier VM3 with explicit cooperative state-machine parking (no stackful coroutine UB), and a Blood-native x86-64 JIT compiler + `pkg/binfmt` AOT support.
+## Package Map
 
-## Workspace Layout
+### Core Calculation & C/WASM ABI (Milestone 1–2)
+| Package | Role |
+|---|---|
+| `pkg/calc_value` | `CellValue`, 14 `ExcelError` codes, `GridArea` (`u64` cell counts, C-20), 1900/1904 dates, case folding |
+| `pkg/calc_soft87` | Pure-Blood 80-bit x87 emulator (`ext80`, `FPREM1`, `excel_sin`, `excel_cos`, `excel_tan`, `excel_acoth`, AMD & Intel models) |
+| `pkg/calc_x87_hw` | Isolated hardware x87 C shim (`fnclex` before `fldcw` + `fptan` C2 guard, PR-4A) |
+| `pkg/calc_syntax` | Lexer & depth-bounded parser (`MAX_FUNCTION_NESTING = 64` including chained `InvokeExpr`) |
+| `pkg/calc_func` | **244 Excel worksheet functions** (`pkg/regex` PCRE2, XXE-safe `pkg/xml`, x87-exact `SUMPRODUCT`) |
+| `pkg/calc_fml` | Sparse formula evaluator (`LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/`BYROW`/`BYCOL`/`MAKEARRAY`), Formula Explorer APIs |
+| `pkg/calc_engine` | Incremental Kahn wave DAG recalc, dynamic spills (`#SPILL!`, `A1#`), PR-4A convergence, `std.tasks.par_map` parallel waves |
+| `pkg/calc_security` | Uniform `MacroSecurity` (C-01/C-02), Windows `Zone.Identifier` + macOS `com.apple.quarantine`, URL allowlist, `LoadBudgets` (C-15/C-16) |
+| `pkg/calc_doc` | Bounded XLSX/XLSM, XLSB (BIFF12), XLS (BIFF8), RFC 4180 CSV/TSV + **single shared MS-CFB & MS-OVBA codec** |
+| `pkg/calc_host` | Multi-workbook `HostSession`, provenance (`Entered`/`Calculated`/`FromFile`/`OutOfDate`/`Unsupported`), undo/redo, Excel Object Model, SVG 1.1 & PDF 1.4 exporters |
+| `pkg/calc_ffi` | Complete **Layer 1 (`dnacalc_functions.h`), Layer 2 (`dnacalc_formulas.h`), and Layer 3 (`dnacalc.h`)** C ABI |
+| `pkg/calc_wasm` | Core WASM32 cdylib (`caps: []`) |
 
-- `pkg/calc_value` — Cell values, Excel errors, UTF-16/UTF-8, dates (1900 Lotus bug & 1904), arrays
-- `pkg/calc_soft87` — Bit-exact 80-bit software x87 (AMD + Intel) + optional C x87 shim
-- `pkg/calc_func` — Worksheet function catalog, coercion, Excel regex, pure-Blood `FILTERXML`
-- `pkg/calc_syntax` — Lossless Excel formula lexer, Pratt parser, AST, highlight, completion
-- `pkg/calc_fml` — Formula evaluator, dynamic arrays, spills, `LET`/`LAMBDA`, F9 & step trace
-- `pkg/calc_engine` — Sparse cell store, dependency DAG, parallel recalc, iterative mode, DataTable
-- `pkg/calc_doc` — Pure-Blood XLSX/XLSM/XLSB/XLS/CSV + OOXML encryption + MS-CFB/OVBA
-- `pkg/calc_security` — Uniform `MacroSecurity::{Off, Guarded, Unguarded}` + MOTW + macOS `com.apple.quarantine`
-- `pkg/calc_host` — Workbook session, object model, tables, pivots, formatting, SVG/PDF/PNG export
-- `pkg/calc_ffi` — Triple C-ABI libraries (`dnacalc_functions`, `dnacalc_formulas`, `dnacalc`)
-- `pkg/calc_vba_*` — VBA7 frontend, OxIR, VM3 + cooperative parking, Blood-native JIT/AOT, COM/DAP
-- `pkg/calc_forms` — Retained cycle-safe Scene, MS-OFORMS parser/rewriter, MSForms adapter
-- `pkg/calc_addins` — XLL ABI/loader (`dlopen`/`dyld`/Win32), surrogate RPC, JS/Office.js bridge
-- `pkg/calc_skin`, `pkg/calc_ui`, `pkg/calc_tui` — Skin-IR, native GPU UI, terminal UI
-- `apps/dnacalc`, `apps/dna_calc_desktop`, `apps/dna_onecalc`, `apps/dna_calc_web`
-- `c_shims/` — Minimal audited C shims (`x87_hw.c`, `xll_variadic.c`, platform helpers)
-- `docs/` — Deviations, Rust sync worklist, Windows/Excel oracle runbook, report, presentation
+### CalcVBA, CalcForms, Add-ins & Skin (Milestone 3)
+| Package | Role |
+|---|---|
+| `pkg/calc_vba_syntax` | Depth-bounded VBA lexer/parser + `vbaProject.bin` extractor (reuses `calc_doc` CFB/OVBA) |
+| `pkg/calc_vba_ir` | `Option Explicit` binder, typed VM3 bytecode IR, structural verifier |
+| `pkg/calc_vba_vm` | `Variant`, stdlib + `pkg/regex`, sandboxed `VbaHal`, explicit cooperative parking (eliminates `corosensei` UB, C-27) |
+| `pkg/calc_vba_jit` | Blood-native x86-64 (+ ARM64 encoder) JIT over owned W^X arena (`mmap`/`mprotect`/`munmap`, C-35) + `pkg/binfmt`-verified ELF64/Mach-O 64/PE32+ AOT |
+| `pkg/calc_vba_com` | Lock-free `IDispatch` bridge (C-28) + DAP/LSP framing with `0o700`/bearer-token checks (C-06) |
+| `pkg/calc_forms` | Cycle/depth-safe `FormScene`, 32-bit PNG IHDR bounds, MS-OFORMS codec, safe VBA event codegen |
+| `pkg/calc_addins` | Variadic `Excel12`/`XLOPER12` C shim + `dlopen`/`dyld`/Win32 loader, C-13 `InPlace` refusal, C-03 surrogate RPC, honest `JsAddinHost` seam |
+| `pkg/calc_skin` | Skin-IR contract, 7 views, Formula Microscope IR, Mac PR `#2` `Cmd`/`Option`/File-menu/multi-window offsets |
 
-## License
+### UI, TUI, Apps & Deployment (Milestone 4)
+| Package / App | Role |
+|---|---|
+| `pkg/calc_ui` | Native Blood GPU UI (`pkg/ui`) with **1,048,576-row Fenwick tree** (`O(log N)` prefix/resize/hit-test), pre-allocated SoA viewport (`std.perf.heap_allocs() == 0`), sparse `64x16` dirty tiles |
+| `pkg/calc_tui` | Whole-cell integer TUI (`pkg/tui`) with ANSI escape sanitization |
+| `apps/dnacalc` | CLI (`eval`, `recalc`, `inspect`, `export`, `vba`, `bench`, `mcp`, `serve-check`) |
+| `apps/dna_calc_desktop` | Native GPU desktop app (`ui.run`) |
+| `apps/dna_onecalc` | Level-0 Formula Explorer (strictly no `calc_engine` or `calc_host` dep) |
+| `apps/dna_calc_web` | Full WASM32 workbook + skin-IR bundle |
+| `apps/verify_core` | Excel bit-exactness oracle harness (`GROUND_TRUTH`, `ARM_BATCH`, `INTEL_BATCH`) |
+| `deploy/{mac,linux,windows}/` | Packaging scripts including macOS PR `#3` `Info.plist` (`com.dnakode.dnacalc`, ad-hoc `codesign`, `.dmg`) |
 
-MIT — Copyright (c) 2026 DNA Kode, Inc.
+## Quickstart
+
+```bash
+export PATH="$HOME/.local/blood:$PATH"
+blood pkg lock
+blood test pkg/calc_value/ pkg/calc_soft87/ pkg/calc_func/ pkg/calc_fml/ pkg/calc_engine/
+blood test pkg/calc_doc/ pkg/calc_host/ pkg/calc_vba_vm/ pkg/calc_vba_jit/ pkg/calc_ui/ pkg/calc_tui/
+blood build apps/dnacalc/ --opt 3 -o /tmp/dnacalc
+/tmp/dnacalc bench
+```
+
+## Documentation
+- [Review & Mac Deviations](docs/deviations/REVIEW_AND_MAC_DEVIATIONS.md)
+- [Rust Sync Worklist](docs/RUST_SYNC_WORKLIST.md)
+- [Windows / Excel / macOS Validation Plan](docs/windows-oracle/PLAN.md)
+- [Port & Comparison Report](docs/report/BLOODCELL_PORT_REPORT.md)
+- [Presentation Deck](docs/presentation/index.html)
