@@ -1,0 +1,21 @@
+/// `calc_vba_vm`: Pure-Blood VBA VM3 runtime (`caps: []`, `test_caps: [.Fs]`):
+/// - Full VBA `Variant` tags (Empty..UDT/Array/Object/Nothing) + UTF-16/BSTR helpers
+/// - Core VBA stdlib + budgeted `pkg/regex` RegExp engine + `Err` object
+/// - Capability-injected `VbaHal` (zero ambient FS/net/shell, `calc_security` checks)
+/// - Explicit state-machine cooperative parking (`YieldHostCall`, `YieldFormShow`)
+///   eliminating `corosensei` fiber UB (Review C-27).
+Package {
+    name: "calc_vba_vm"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_doc" }
+        Dep { name: "calc_host" }
+        Dep { name: "calc_vba_syntax" }
+        Dep { name: "calc_vba_ir" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

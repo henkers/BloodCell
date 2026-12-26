@@ -1,0 +1,20 @@
+/// `calc_addins`: XLL add-in host (`c/xll_shim.c` variadic `Excel12` + `dlopen`/`dyld`/Win32),
+/// Review C-13 refusal of unsafe `InPlace` loading, Review C-03 locked-down surrogate RPC
+/// framing, and `JsAddinRuntime` seam (`NotModeled` deferring QuickJS/`blood-browser` decoupling).
+Package {
+    name: "calc_addins"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_func" }
+        Dep { name: "calc_host" }
+    ]
+    ffi: Ffi {
+        symbols: ["bc_xll_*"]
+        common: Link {
+            c_sources: ["c/xll_shim.c"]
+        }
+    }
+}

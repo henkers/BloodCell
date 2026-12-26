@@ -1,0 +1,52 @@
+namespace calc_forms
+
+test "FormScene cycle rejection, PNG IHDR bounds, OFORMS roundtrip, and safe codegen" {
+    let s = FormScene.new("PlannerForm")
+    let btn = FormNode {
+        id: 0u32, name: "btnOk", kind: .CommandButton, caption: "OK",
+        left: 10i32, top: 20i32, width: 80i32, height: 24i32, children: [],
+    }
+    let bid = s.add_control(0u32, move btn).ok() ?? { assert false; return }
+    assert validate_scene(s) is .Ok(2u32)
+
+    // OFORMS binary roundtrip
+    let enc = encode_oforms(s).ok() ?? { assert false; return }
+    let dec = decode_oforms(enc.view_of()).ok() ?? { assert false; return }
+    assert dec.title == "PlannerForm"
+    assert dec.nodes.len() == 2u64
+    assert dec.nodes[1u64].caption == "OK"
+
+    // Inject cycle -> MUST be rejected
+    s.nodes[bid.to_u64()].children.push(0u32)
+    assert validate_scene(s) is .Err(.CycleDetected)
+
+    // PNG IHDR validation (valid 16x16 vs oversized 50000x50000)
+    let ok_png: [u8] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 16u8,
+    ]
+    assert validate_png_ihdr(ok_png) is .Ok((16u32, 16u32))
+    let bad_png: [u8] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 195u8, 80u8, 0u8, 0u8, 195u8, 80u8,
+    ]
+    assert validate_png_ihdr(bad_png) is .Err(.PngTooLarge)
+
+    // Safe event codegen rejects injection
+    assert generate_event_handler("btnOk", "Click") is .Ok(_)
+    assert generate_event_handler("btn\r\nShell", "Click") is .Err(.UnsafeIdentifier)
+}
+
+test "real DnaCalc planner.xlsm UserForm streams discovered" {
+    let path = "/home/antigravity/DnaCalc/DnaCalc/crates/calc-host-vba/tests/fixtures/calcforms/planner.xlsm"
+    let budgets = calc_security.LoadBudgets.default()
+    provide { std.sys.SystemFs } {
+        let bytes = (try std.sys.Fs.read(path)).ok() ?? { assert false; return }
+        let doc = calc_doc.read_xlsx(bytes.view_of(), budgets).ok() ?? { assert false; return }
+        assert doc.vba.has_vba
+        let forms = discover_userforms(doc.vba.raw_bin.view_of(), budgets).ok() ?? { assert false; return }
+        assert forms.len() >= 1u64
+    }
+}

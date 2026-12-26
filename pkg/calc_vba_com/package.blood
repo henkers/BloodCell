@@ -1,0 +1,14 @@
+/// `calc_vba_com`: Pure-Blood OLE Automation `IDispatch` bridge (lock-free external callback
+/// boundary, Review C-28) and DAP/LSP JSON-RPC protocol core with Review C-06 socket policy
+/// (`0o700` dir mode + constant-time CSPRNG bearer token validation).
+Package {
+    name: "calc_vba_com"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_host" }
+        Dep { name: "calc_vba_vm" }
+    ]
+}

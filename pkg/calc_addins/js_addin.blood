@@ -1,0 +1,46 @@
+namespace calc_addins
+
+// JS / Office.js add-in runtime seam.
+// Evaluation note (2026-12-26): `context-dot-dev/blood-browser` implements a pure-Blood JS
+// engine inside `pkg/engine/js/`, but directly references `web.*`, `dom.*`, `html.*`, `css.*`,
+// `net.*`, and `unorm.*` across ~20 files. Per owner guidance (#2/#4/#5: defer JS add-ins as
+// lower priority), this module defines the capability seam and honestly returns `NotModeled`
+// until either `blood-browser`'s JS core is extracted or QuickJS is linked as an optional backend.
+
+@derive(Copy, Eq, Show)
+pub enum JsBackendKind {
+    NoneDeferred
+    BloodBrowserExtracted
+    QuickJsOptional
+}
+
+pub struct JsAddinHost {
+    pub backend: JsBackendKind
+    pub manifest_urls_checked: u64
+}
+
+pub fn JsAddinHost.new() -> JsAddinHost {
+    JsAddinHost { backend: .NoneDeferred, manifest_urls_checked: 0u64 }
+}
+
+/// Validates an Office.js add-in manifest URL against `calc_security` allowlist (Review C-07/C-12).
+pub fn JsAddinHost.validate_manifest_url(mut h: JsAddinHost, url: str) -> Result<str, AddinError> {
+    h.manifest_urls_checked += 1u64
+    match calc_security.validate_url(url) {
+        .Ok(u) => .Ok(u)
+        .Err(_) => .Err(.UntrustedSource)
+    }
+}
+
+/// Honest refusal when attempting JS UDF evaluation without a linked JS runtime.
+pub fn JsAddinHost.eval_udf(h: JsAddinHost, fn_name: str, _args: [calc_value.CellValue]) -> calc_value.CellValue {
+    match h.backend {
+        .NoneDeferred => .NotModeled {
+            nm: calc_value.NotModeled.new(
+                "js-addin",
+                "JS add-in runtime deferred for '${fn_name}' (blood-browser pkg/engine/js is coupled to web/dom; optional QuickJS adapter documented)"
+            )
+        }
+        _ => .NotModeled { nm: calc_value.NotModeled.new("js-addin", "backend not linked in this build") }
+    }
+}

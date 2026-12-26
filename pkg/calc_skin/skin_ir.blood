@@ -1,0 +1,207 @@
+namespace calc_skin
+
+// Skin-IR contract above calculation/host layers and below native GPU UI (`pkg/ui`),
+// TUI (`pkg/tui`), and Web (`dna_calc_web`).
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ViewKind {
+    Classic
+    Explorer
+    Inspector
+    Notebook
+    Map
+    Board
+    Custom
+}
+
+pub fn ViewKind.label(v: ViewKind) -> str {
+    match v {
+        .Classic => "Classic Grid"
+        .Explorer => "Formula Explorer"
+        .Inspector => "Inspector"
+        .Notebook => "Notebook"
+        .Map => "Dependency Map"
+        .Board => "Kanban Board"
+        .Custom => "Custom View"
+    }
+}
+
+pub fn all_views() -> Vec<ViewKind> {
+    [.Classic, .Explorer, .Inspector, .Notebook, .Map, .Board, .Custom]
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlatformOs {
+    Windows
+    MacOs
+    Linux
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyChord {
+    pub code: u8
+    pub ctrl: bool
+    pub meta: bool   // Cmd on macOS
+    pub alt: bool    // Option on macOS
+    pub shift: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutAction {
+    None
+    NewWorkbook
+    OpenWorkbook
+    SaveWorkbook
+    Undo
+    Redo
+    Copy
+    Paste
+    Recalculate
+    SwitchView { view: ViewKind }
+    QuitApp
+    ShowKeyTips
+}
+
+/// Incorporates merged DnaCalc Mac PR #2 (`3d0c8611`):
+/// - On macOS, `Cmd` (`meta`) replaces `Ctrl` for app commands
+/// - `Option` (`alt`) types characters on macOS and NEVER triggers ribbon key tips
+/// - `Cmd+Q` quits all windows cleanly on macOS.
+pub fn resolve_shortcut(os: PlatformOs, k: KeyChord) -> ShortcutAction {
+    let primary = match os {
+        .MacOs => k.meta
+        _ => k.ctrl
+    }
+    if os is .MacOs && k.alt && !k.meta && !k.ctrl {
+        return .None // Option types characters on macOS; no key tips
+    }
+    if !(os is .MacOs) && k.alt && !k.ctrl && !k.meta && k.code == 0u8 {
+        return .ShowKeyTips
+    }
+    if primary {
+        let ch = if k.code >= 97u8 && k.code <= 122u8 { k.code - 32u8 } else { k.code }
+        return match ch {
+            78u8 => .NewWorkbook   // N
+            79u8 => .OpenWorkbook  // O
+            83u8 => .SaveWorkbook  // S
+            90u8 => if k.shift { .Redo } else { .Undo } // Z / Shift+Z
+            89u8 => .Redo          // Y
+            67u8 => .Copy          // C
+            86u8 => .Paste         // V
+            81u8 => if os is .MacOs { .QuitApp } else { .None } // Cmd+Q
+            49u8 => .SwitchView { view: .Classic }
+            50u8 => .SwitchView { view: .Explorer }
+            51u8 => .SwitchView { view: .Inspector }
+            52u8 => .SwitchView { view: .Notebook }
+            53u8 => .SwitchView { view: .Map }
+            54u8 => .SwitchView { view: .Board }
+            55u8 => .SwitchView { view: .Custom }
+            _ => .None
+        }
+    }
+    if k.code == 120u8 { return .Recalculate } // F9
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct SkinPalette {
+    pub bg: u32
+    pub surface: u32
+    pub grid_line: u32
+    pub header_bg: u32
+    pub text: u32
+    pub muted: u32
+    pub accent: u32
+    pub error_fg: u32
+    pub spill_border: u32
+}
+
+pub fn SkinPalette.light() -> SkinPalette {
+    SkinPalette {
+        bg: 0xFFFFFFFFu32,
+        surface: 0xFFF8FAFCu32,
+        grid_line: 0xFFE2E8F0u32,
+        header_bg: 0xFFF1F5F9u32,
+        text: 0xFF0F172Au32,
+        muted: 0xFF64748Bu32,
+        accent: 0xFF0E7490u32,
+        error_fg: 0xFFB91C1Cu32,
+        spill_border: 0xFF2563EBu32,
+    }
+}
+
+pub fn SkinPalette.dark() -> SkinPalette {
+    SkinPalette {
+        bg: 0xFF0F172Au32,
+        surface: 0xFF1E293Bu32,
+        grid_line: 0xFF334155u32,
+        header_bg: 0xFF1E293Bu32,
+        text: 0xFFF1F5F9u32,
+        muted: 0xFF94A3B8u32,
+        accent: 0xFF22D3EEu32,
+        error_fg: 0xFFF87171u32,
+        spill_border: 0xFF60A5FAu32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TileRect {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub dirty: bool
+}
+
+@derive(Eq, Show)
+pub struct MicroscopeStep {
+    pub start: u64
+    pub len: u64
+    pub depth: u32
+    pub display: str
+    pub skipped_branch: bool
+}
+
+/// Builds Formula Microscope IR directly from `calc_fml.formula_steps`.
+pub fn build_microscope(mut book: calc_host.WorkbookState, addr: str) -> Vec<MicroscopeStep> {
+    let steps = calc_host.book_formula_steps(mut book, addr).ok() ?? []
+    let out: Vec<MicroscopeStep> = []
+    for st in steps {
+        let skipped = st.value is .Missing
+        let disp = match st.value {
+            .Missing => "(not evaluated)"
+            .Empty => ""
+            .Number { v } => "${v}"
+            .Text { s } => s.clone()
+            .Bool { b } => if b { "TRUE" } else { "FALSE" }
+            .Error { e } => e.spelling()
+            .NotModeled { nm } => "NotModeled(${nm.feature})"
+            .Array { arr } => "{${arr.rows}x${arr.cols}}"
+            .Ref { .. } => "#REF"
+        }
+        out.push(MicroscopeStep { start: st.start, len: st.len, depth: st.depth, display: disp, skipped_branch: skipped })
+    }
+    out
+}
+
+/// Returns standard File menu items (merged Mac PR #2).
+pub fn file_menu_items(os: PlatformOs) -> Vec<str> {
+    let mod_key = if os is .MacOs { "Cmd" } else { "Ctrl" }
+    let items: Vec<str> = [
+        "New (${mod_key}+N)",
+        "Open... (${mod_key}+O)",
+        "Save (${mod_key}+S)",
+        "Undo (${mod_key}+Z)",
+    ]
+    if os is .MacOs {
+        items.push("Quit DNA Calc (Cmd+Q)")
+    } else {
+        items.push("Exit")
+    }
+    items
+}
+
+/// Window cascade offset for multi-window Mac sessions (merged Mac PR #2).
+pub fn mac_window_offset(window_index: u32) -> (f32, f32) {
+    let step = (window_index % 12u32).to_f32() * 24.0
+    (80.0 + step, 80.0 + step)
+}

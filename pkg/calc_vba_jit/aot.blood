@@ -1,0 +1,184 @@
+namespace calc_vba_jit
+
+// AOT object emitters producing minimal, valid ELF64, Mach-O 64, and PE32+ COFF/image byte buffers
+// containing compiled VBA machine code — verified directly using Blood's `pkg/binfmt` parsers!
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    for i in 0u32..4u32 { out.push(((v >> (i * 8u32)) & 0xFFu32).to_u8()) }
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 { out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8()) }
+}
+
+fn pad_to(mut out: Vec<u8>, target_len: u64) {
+    while out.len() < target_len { out.push(0u8) }
+}
+
+fn push_fixed_ascii(mut out: Vec<u8>, s: str, width: u64) {
+    let b: [u8] = s
+    let lim = if b.len < width { b.len } else { width }
+    for i in 0u64..lim { out.push(b[i]) }
+    for _ in lim..width { out.push(0u8) }
+}
+
+/// Emits a minimal valid ELF64 relocatable object (`ET_REL`, x86-64 or AArch64) with `.text` + `.shstrtab`.
+pub fn emit_elf64_object(code: [u8], is_arm64: bool) -> Vec<u8> {
+    let shstrtab = "\0.text\0.shstrtab\0"
+    let shstr_b: [u8] = shstrtab
+    let text_off: u64 = 64u64
+    let shstr_off = text_off + code.len
+    let shoff = (shstr_off + shstr_b.len + 7u64) & (7u64 ^ 0xFFFFFFFFFFFFFFFFu64)
+
+    let out: Vec<u8> = []
+    // ELF64 Header (64 bytes)
+    out.push(0x7Fu8); out.push(69u8); out.push(76u8); out.push(70u8) // \x7FELF
+    out.push(2u8) // ELFCLASS64
+    out.push(1u8) // ELFDATA2LSB
+    out.push(1u8) // EV_CURRENT
+    for _ in 0u64..9u64 { out.push(0u8) }
+    push_u16_le(mut out, 1u16) // ET_REL
+    push_u16_le(mut out, if is_arm64 { 183u16 } else { 62u16 }) // EM_AARCH64 / EM_X86_64
+    push_u32_le(mut out, 1u32) // e_version
+    push_u64_le(mut out, 0u64) // e_entry
+    push_u64_le(mut out, 0u64) // e_phoff
+    push_u64_le(mut out, shoff) // e_shoff
+    push_u32_le(mut out, 0u32) // e_flags
+    push_u16_le(mut out, 64u16) // e_ehsize
+    push_u16_le(mut out, 0u16) // e_phentsize
+    push_u16_le(mut out, 0u16) // e_phnum
+    push_u16_le(mut out, 64u16) // e_shentsize
+    push_u16_le(mut out, 3u16) // e_shnum (NULL, .text, .shstrtab)
+    push_u16_le(mut out, 2u16) // e_shstrndx
+
+    for b in code { out.push(b) }
+    for b in shstr_b { out.push(b) }
+    pad_to(mut out, shoff)
+
+    // Section 0: SHT_NULL
+    for _ in 0u64..64u64 { out.push(0u8) }
+    // Section 1: .text (SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR)
+    push_u32_le(mut out, 1u32) // sh_name
+    push_u32_le(mut out, 1u32) // SHT_PROGBITS
+    push_u64_le(mut out, 6u64) // SHF_ALLOC | SHF_EXECINSTR
+    push_u64_le(mut out, 0u64) // sh_addr
+    push_u64_le(mut out, text_off)
+    push_u64_le(mut out, code.len)
+    push_u32_le(mut out, 0u32); push_u32_le(mut out, 0u32)
+    push_u64_le(mut out, 16u64); push_u64_le(mut out, 0u64)
+    // Section 2: .shstrtab (SHT_STRTAB)
+    push_u32_le(mut out, 7u32)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, shstr_off)
+    push_u64_le(mut out, shstr_b.len)
+    push_u32_le(mut out, 0u32); push_u32_le(mut out, 0u32)
+    push_u64_le(mut out, 1u64); push_u64_le(mut out, 0u64)
+    out
+}
+
+/// Emits a minimal valid Mach-O 64 `MH_OBJECT` with one `__TEXT,__text` segment/section.
+pub fn emit_macho64_object(code: [u8], is_arm64: bool) -> Vec<u8> {
+    let seg_cmd_size: u32 = 72u32 + 80u32 // LC_SEGMENT_64 + 1 section_64
+    let data_off: u64 = 32u64 + seg_cmd_size.to_u64()
+    let out: Vec<u8> = []
+    // mach_header_64 (32 bytes)
+    push_u32_le(mut out, 0xFEEDFACFu32) // MH_MAGIC_64
+    push_u32_le(mut out, if is_arm64 { 0x0100000Cu32 } else { 0x01000007u32 }) // ARM64 / X86_64
+    push_u32_le(mut out, 0u32) // cpusubtype
+    push_u32_le(mut out, 1u32) // MH_OBJECT
+    push_u32_le(mut out, 1u32) // ncmds
+    push_u32_le(mut out, seg_cmd_size) // sizeofcmds
+    push_u32_le(mut out, 0u32) // flags
+    push_u32_le(mut out, 0u32) // reserved
+    // LC_SEGMENT_64 (72 bytes)
+    push_u32_le(mut out, 0x19u32)
+    push_u32_le(mut out, seg_cmd_size)
+    push_fixed_ascii(mut out, "", 16u64)
+    push_u64_le(mut out, 0u64) // vmaddr
+    push_u64_le(mut out, code.len) // vmsize
+    push_u64_le(mut out, data_off) // fileoff
+    push_u64_le(mut out, code.len) // filesize
+    push_u32_le(mut out, 7u32) // maxprot
+    push_u32_le(mut out, 5u32) // initprot (RX)
+    push_u32_le(mut out, 1u32) // nsects
+    push_u32_le(mut out, 0u32) // flags
+    // section_64 __text,__TEXT (80 bytes)
+    push_fixed_ascii(mut out, "__text", 16u64)
+    push_fixed_ascii(mut out, "__TEXT", 16u64)
+    push_u64_le(mut out, 0u64) // addr
+    push_u64_le(mut out, code.len) // size
+    push_u32_le(mut out, data_off.to_u32()) // offset
+    push_u32_le(mut out, 4u32) // align 2^4
+    push_u32_le(mut out, 0u32); push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0x80000400u32) // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    push_u32_le(mut out, 0u32); push_u32_le(mut out, 0u32); push_u32_le(mut out, 0u32)
+    for b in code { out.push(b) }
+    out
+}
+
+/// Emits a minimal valid PE32+ (AMD64) image with a `.text` section for `binfmt.parse_pe`.
+pub fn emit_pe64_image(code: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // DOS header (64 bytes) with e_lfanew = 0x80
+    out.push(0x4Du8); out.push(0x5Au8) // MZ
+    pad_to(mut out, 0x3Cu64)
+    push_u32_le(mut out, 0x80u32)
+    pad_to(mut out, 0x80u64)
+    // PE signature
+    out.push(80u8); out.push(69u8); out.push(0u8); out.push(0u8) // PE\0\0
+    // COFF File Header (20 bytes)
+    push_u16_le(mut out, 0x8664u16) // IMAGE_FILE_MACHINE_AMD64
+    push_u16_le(mut out, 1u16) // NumberOfSections
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32); push_u32_le(mut out, 0u32)
+    push_u16_le(mut out, 240u16) // SizeOfOptionalHeader (PE32+)
+    push_u16_le(mut out, 0x0022u16) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    // Optional Header PE32+ (240 bytes)
+    let opt_start = out.len()
+    push_u16_le(mut out, 0x020Bu16) // PE32+ magic
+    out.push(14u8); out.push(0u8)
+    push_u32_le(mut out, 512u32) // SizeOfCode
+    push_u32_le(mut out, 0u32); push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0x1000u32) // AddressOfEntryPoint
+    push_u32_le(mut out, 0x1000u32) // BaseOfCode
+    push_u64_le(mut out, 0x140000000u64) // ImageBase
+    push_u32_le(mut out, 0x1000u32) // SectionAlignment
+    push_u32_le(mut out, 0x200u32) // FileAlignment
+    pad_to(mut out, opt_start + 56u64)
+    push_u32_le(mut out, 0x2000u32) // SizeOfImage
+    push_u32_le(mut out, 0x200u32) // SizeOfHeaders
+    pad_to(mut out, opt_start + 108u64)
+    push_u32_le(mut out, 16u32) // NumberOfRvaAndSizes
+    pad_to(mut out, opt_start + 240u64)
+    // Section header .text (40 bytes)
+    push_fixed_ascii(mut out, ".text", 8u64)
+    push_u32_le(mut out, code.len.to_u32()) // VirtualSize
+    push_u32_le(mut out, 0x1000u32) // VirtualAddress
+    push_u32_le(mut out, 0x200u32) // SizeOfRawData
+    push_u32_le(mut out, 0x200u32) // PointerToRawData
+    push_u32_le(mut out, 0u32); push_u32_le(mut out, 0u32)
+    push_u16_le(mut out, 0u16); push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0x60000020u32) // CODE | EXECUTE | READ
+    pad_to(mut out, 0x200u64)
+    for b in code { out.push(b) }
+    pad_to(mut out, 0x400u64)
+    out
+}
+
+/// Validates emitted ELF64, Mach-O 64, and PE32+ images directly using Blood's `pkg/binfmt`.
+pub fn verify_aot_formats(code: [u8]) -> bool {
+    let elf = emit_elf64_object(code, false)
+    let mach = emit_macho64_object(code, false)
+    let pe = emit_pe64_image(code)
+    let ok_elf = binfmt.parse_elf64(elf.view_of()) is .Some(_)
+    let ok_mach = binfmt.parse_macho64(mach.view_of()) is .Some(_)
+    let ok_pe = binfmt.parse_pe(pe.view_of()) is .Some(_)
+    ok_elf && ok_mach && ok_pe
+}

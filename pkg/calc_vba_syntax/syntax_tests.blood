@@ -1,0 +1,24 @@
+namespace calc_vba_syntax
+
+test "parse VBA module withOption Explicit, loop, Select Case, Error handler" {
+    let src = "Option Explicit\r\nFunction SumTo(ByVal n As Long) As Long\r\n  Dim i As Long, total As Long\r\n  total = 0\r\n  For i = 1 To n\r\n    total = total + i\r\n  Next i\r\n  SumTo = total\r\nEnd Function\r\n"
+    let m = parse_module("Mod1", src).ok() ?? { assert false; return }
+    assert m.option_explicit
+    assert m.procs.len() == 1u64
+    assert m.procs[0u64].name == "SumTo"
+    assert m.procs[0u64].params.len() == 1u64
+    assert !m.procs[0u64].params[0u64].by_ref
+    assert m.procs[0u64].body.len() == 4u64
+}
+
+test "extract real DnaCalc dna-simple.xlsm vbaProject.bin" {
+    let path = "/home/antigravity/DnaCalc/DnaCalc/crates/calc-vba/tests/corpus/inbook/dna-simple.xlsm"
+    let budgets = calc_security.LoadBudgets.default()
+    provide { std.sys.SystemFs } {
+        let bytes = (try std.sys.Fs.read(path)).ok() ?? { assert false; return }
+        let doc = calc_doc.read_xlsx(bytes.view_of(), budgets).ok() ?? { assert false; return }
+        assert doc.vba.has_vba
+        let mods = extract_vba_modules(doc.vba.raw_bin.view_of(), budgets).ok() ?? { assert false; return }
+        assert mods.len() >= 1u64
+    }
+}

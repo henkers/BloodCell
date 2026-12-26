@@ -1,0 +1,77 @@
+namespace calc_vba_com
+
+// OLE Automation `IDispatch`-style late-bound dispatcher over `calc_host.om_member`.
+// Review C-28 fix: NEVER holds a lock across external COM/host callbacks — callers pass
+// an explicit snapshot/handle and `call_depth` guards re-entrant recursion.
+
+pub const MAX_DISPATCH_DEPTH: u32 = 32u32
+
+@derive(Copy, Eq, Show)
+pub enum ComError {
+    UnknownMember
+    BadDispId
+    ReentrancyLimit
+    HostError
+    InvalidObject
+}
+
+pub struct ComDispatcher {
+    next_disp_id: i32
+    name_to_id: Map<str, i32>
+    id_to_name: Map<i32, str>
+    pub call_depth: u32
+}
+
+pub fn ComDispatcher.new() -> ComDispatcher {
+    let d = ComDispatcher {
+        next_disp_id: 1i32,
+        name_to_id: Map.new<str, i32>(),
+        id_to_name: Map.new<i32, str>(),
+        call_depth: 0u32,
+    }
+    let builtins: Vec<str> = ["Name", "Version", "ActiveWorkbook", "Workbooks", "ActiveSheet", "Worksheets", "Range", "Cells", "Value", "Formula", "Calculate", "Font", "Interior", "Bold", "Color", "Count", "Item", "Add"]
+    for nm in builtins { let _ = d.get_id_of_name(nm) }
+    d
+}
+
+pub fn ComDispatcher.get_id_of_name(mut d: ComDispatcher, name: str) -> i32 {
+    let key = calc_value.ascii_upper(name)
+    if d.name_to_id.get_cloned(key) is .Some(id) { return id }
+    let id = d.next_disp_id
+    d.next_disp_id += 1i32
+    d.name_to_id.insert(key.clone(), id)
+    d.id_to_name.insert(id, key)
+    id
+}
+
+/// Lock-free `IDispatch::Invoke` over `calc_host.om_member` with bounded re-entrancy.
+pub fn ComDispatcher.invoke(
+    mut d: ComDispatcher,
+    mut book: calc_host.WorkbookState,
+    obj_handle: u64,
+    disp_id: i32,
+    how: i32,
+    args: [calc_vba_vm.Variant],
+) -> Result<calc_vba_vm.Variant, ComError> {
+    if d.call_depth >= MAX_DISPATCH_DEPTH { return .Err(.ReentrancyLimit) }
+    let .Some(member) = d.id_to_name.get_cloned(disp_id) else { return .Err(.BadDispId) }
+    let cv_args: Vec<calc_value.CellValue> = []
+    for a in args { cv_args.push(a.to_cell_value()) }
+
+    d.call_depth += 1u32
+    let res = calc_host.om_member(mut book, obj_handle, member, how, cv_args.view_of())
+    d.call_depth -= 1u32
+
+    match res {
+        .Ok(.Val { value }) => .Ok(calc_vba_vm.Variant.from_cell_value(value))
+        .Ok(.Obj { handle, .. }) => .Ok(.Object { handle })
+        .Ok(.Table { values, .. }) => {
+            let items: Vec<calc_vba_vm.Variant> = []
+            for v in values { items.push(calc_vba_vm.Variant.from_cell_value(v)) }
+            .Ok(.Array { items, lower: 1i64 })
+        }
+        .Err(.InvalidObject) => .Err(.InvalidObject)
+        .Err(.InvalidMember) => .Err(.UnknownMember)
+        .Err(_) => .Err(.HostError)
+    }
+}

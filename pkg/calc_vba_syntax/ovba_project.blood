@@ -1,0 +1,93 @@
+namespace calc_vba_syntax
+
+// Extracts VBA module names and source text from `xl/vbaProject.bin` using
+// `calc_doc`'s SINGLE shared MS-CFB container reader and MS-OVBA LZ77 decompressor.
+
+@derive(Eq, Show)
+pub struct ExtractedModule {
+    pub name: str
+    pub stream_name: str
+    pub source: str
+}
+
+/// Extracts VBA modules from a raw `vbaProject.bin` compound binary payload.
+pub fn extract_vba_modules(vba_bin: [u8], budgets: calc_security.LoadBudgets) -> Result<Vec<ExtractedModule>, VbaSyntaxError> {
+    let cfb = match calc_doc.CfbArchive.parse(vba_bin, budgets) {
+        .Ok(c) => c
+        .Err(_) => return .Err(.MalformedProject)
+    }
+    let out: Vec<ExtractedModule> = []
+    let names = cfb.stream_names()
+    // Parse PROJECT stream if available to discover Module=/Document=/Class= entries cleanly.
+    let known: Vec<str> = []
+    if cfb.read_stream("PROJECT", budgets) is .Ok(proj_bytes) {
+        let ptxt = (try std.text.from_utf8_slice(proj_bytes.view_of())).ok() ?? ""
+        let pos: u64 = 0u64
+        let pb: [u8] = ptxt
+        while pos < pb.len {
+            let nl = pos
+            while nl < pb.len && pb[nl] != 10u8 && pb[nl] != 13u8 { nl += 1u64 }
+            let line = slice_str(pb, pos, nl)
+            pos = nl + 1u64
+            if line.starts_with("Module=") {
+                let lb: [u8] = line
+                known.push(slice_str(lb, 7u64, lb.len).trim())
+            } else if line.starts_with("Class=") {
+                let lb: [u8] = line
+                known.push(slice_str(lb, 6u64, lb.len).trim())
+            } else if line.starts_with("Document=") {
+                let lb: [u8] = line
+                let rest = slice_str(lb, 9u64, lb.len)
+                let rb: [u8] = rest
+                let sl: u64 = rb.len
+                for j in 0u64..rb.len { if rb[j] == 47u8 { sl = j; break } }
+                known.push(slice_str(rb, 0u64, sl).trim())
+            }
+        }
+    }
+    // Check every CFB stream that matches a known module or carries an OVBA 0x01 compressed module tail.
+    for sname in names {
+        if sname == "PROJECT" || sname == "PROJECTwm" || sname == "dir" || sname == "_VBA_PROJECT" || sname == "PROJECTlk" {
+            continue
+        }
+        let is_known = known.len() == 0u64
+        for k in known {
+            if calc_value.ascii_eq_ci(k, sname) { is_known = true; break }
+        }
+        if !is_known { continue }
+        if cfb.read_stream(sname, budgets) is .Ok(raw) {
+            if let_source_from_stream(raw.view_of(), budgets.max_entry_bytes) is .Some(src) {
+                out.push(ExtractedModule { name: sname.clone(), stream_name: sname.clone(), source: src })
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Attempts MS-OVBA decompression from offset 0 or from a scanned `0x01 xx (0xB0..0xBF)` chunk header
+/// (when `MODULEOFFSET` from `dir` stream is unavailable).
+fn let_source_from_stream(raw: [u8], max_out: u64) -> Option<str> {
+    if raw.len < 4u64 { return .None }
+    if raw[0u64] == 0x01u8 {
+        if calc_doc.ovba_decompress(raw, max_out) is .Ok(dec) {
+            let s = (try std.text.from_utf8_slice(dec.view_of())).ok() ?? ""
+            if s.contains("Attribute ") || s.contains("Sub ") || s.contains("Function ") || s.contains("Option ") {
+                return .Some(s)
+            }
+        }
+    }
+    let lim = if raw.len > 65536u64 { 65536u64 } else { raw.len }
+    let i: u64 = 0u64
+    while i + 4u64 < lim {
+        if raw[i] == 0x01u8 && (raw[i + 2u64] & 0xF0u8) == 0xB0u8 {
+            if calc_doc.ovba_decompress(raw[i..raw.len], max_out) is .Ok(dec) {
+                let s = (try std.text.from_utf8_slice(dec.view_of())).ok() ?? ""
+                if s.contains("Attribute VB_Name") || s.contains("Sub ") || s.contains("Function ") || s.contains("Option ") {
+                    return .Some(s)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}

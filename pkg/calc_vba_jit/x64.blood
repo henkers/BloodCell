@@ -1,0 +1,169 @@
+namespace calc_vba_jit
+
+// Pure-Blood x86-64 machine code emitter modeled on Blood's `compiler/asm/x64.blood`.
+// Supports SysV AMD64 frame setup, `[rbp + disp32]` slots, 64-bit integer arithmetic,
+// comparisons, and backpatched `rel32` branches.
+
+@derive(Copy, Eq, Show)
+pub enum Cond64 {
+    E
+    Ne
+    L
+    Le
+    G
+    Ge
+}
+
+fn Cond64.code(c: Cond64) -> u8 {
+    match c {
+        .E => 0x04u8
+        .Ne => 0x05u8
+        .L => 0x0Cu8
+        .Le => 0x0Eu8
+        .G => 0x0Fu8
+        .Ge => 0x0Du8
+    }
+}
+
+pub struct X64Buf {
+    pub bytes: Vec<u8>
+    pub labels: Vec<i64>
+    pub fixups: Vec<(u64, u32)> // (disp32 offset, label_id)
+}
+
+pub fn X64Buf.new() -> X64Buf {
+    X64Buf { bytes: [], labels: [], fixups: [] }
+}
+
+pub fn X64Buf.emit_u8(mut b: X64Buf, v: u8) { b.bytes.push(v) }
+
+pub fn X64Buf.emit_u32(mut b: X64Buf, v: u32) {
+    b.bytes.push((v & 0xFFu32).to_u8())
+    b.bytes.push(((v >> 8u32) & 0xFFu32).to_u8())
+    b.bytes.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.bytes.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn X64Buf.emit_i32(mut b: X64Buf, v: i32) { b.emit_u32(v.to_u32()) }
+
+pub fn X64Buf.emit_i64(mut b: X64Buf, v: i64) {
+    let u = v.to_u64()
+    for i in 0u64..8u64 {
+        b.bytes.push(((u >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+pub fn X64Buf.new_label(mut b: X64Buf) -> u32 {
+    let id = b.labels.len().to_u32()
+    b.labels.push(-1i64)
+    id
+}
+
+pub fn X64Buf.bind(mut b: X64Buf, lbl: u32) {
+    b.labels[lbl.to_u64()] = b.bytes.len().to_i64()
+}
+
+pub fn X64Buf.prologue(mut b: X64Buf, frame_bytes: u32) {
+    // push rbp; mov rbp, rsp; sub rsp, frame_bytes
+    b.emit_u8(0x55u8)
+    b.emit_u8(0x48u8); b.emit_u8(0x89u8); b.emit_u8(0xE5u8)
+    b.emit_u8(0x48u8); b.emit_u8(0x81u8); b.emit_u8(0xECu8); b.emit_u32(frame_bytes)
+}
+
+pub fn X64Buf.epilogue(mut b: X64Buf) {
+    // leave; ret
+    b.emit_u8(0xC9u8)
+    b.emit_u8(0xC3u8)
+}
+
+pub fn X64Buf.mov_rax_imm64(mut b: X64Buf, imm: i64) {
+    b.emit_u8(0x48u8); b.emit_u8(0xB8u8); b.emit_i64(imm)
+}
+
+pub fn X64Buf.load_rax_rbp(mut b: X64Buf, disp: i32) {
+    // mov rax, [rbp + disp32]
+    b.emit_u8(0x48u8); b.emit_u8(0x8Bu8); b.emit_u8(0x85u8); b.emit_i32(disp)
+}
+
+pub fn X64Buf.load_rcx_rbp(mut b: X64Buf, disp: i32) {
+    // mov rcx, [rbp + disp32]
+    b.emit_u8(0x48u8); b.emit_u8(0x8Bu8); b.emit_u8(0x8Du8); b.emit_i32(disp)
+}
+
+pub fn X64Buf.store_rbp_rax(mut b: X64Buf, disp: i32) {
+    // mov [rbp + disp32], rax
+    b.emit_u8(0x48u8); b.emit_u8(0x89u8); b.emit_u8(0x85u8); b.emit_i32(disp)
+}
+
+pub fn X64Buf.store_rbp_rdi(mut b: X64Buf, disp: i32) {
+    // mov [rbp + disp32], rdi (SysV arg0)
+    b.emit_u8(0x48u8); b.emit_u8(0x89u8); b.emit_u8(0xBDu8); b.emit_i32(disp)
+}
+
+pub fn X64Buf.store_rbp_rsi(mut b: X64Buf, disp: i32) {
+    // mov [rbp + disp32], rsi (SysV arg1)
+    b.emit_u8(0x48u8); b.emit_u8(0x89u8); b.emit_u8(0xB5u8); b.emit_i32(disp)
+}
+
+pub fn X64Buf.add_rax_rcx(mut b: X64Buf) { b.emit_u8(0x48u8); b.emit_u8(0x01u8); b.emit_u8(0xC8u8) }
+pub fn X64Buf.sub_rax_rcx(mut b: X64Buf) { b.emit_u8(0x48u8); b.emit_u8(0x29u8); b.emit_u8(0xC8u8) }
+pub fn X64Buf.imul_rax_rcx(mut b: X64Buf) { b.emit_u8(0x48u8); b.emit_u8(0x0Fu8); b.emit_u8(0xAFu8); b.emit_u8(0xC1u8) }
+pub fn X64Buf.neg_rax(mut b: X64Buf) { b.emit_u8(0x48u8); b.emit_u8(0xF7u8); b.emit_u8(0xD8u8) }
+pub fn X64Buf.not_rax(mut b: X64Buf) { b.emit_u8(0x48u8); b.emit_u8(0xF7u8); b.emit_u8(0xD0u8) }
+pub fn X64Buf.and_rax_rcx(mut b: X64Buf) { b.emit_u8(0x48u8); b.emit_u8(0x21u8); b.emit_u8(0xC8u8) }
+pub fn X64Buf.or_rax_rcx(mut b: X64Buf) { b.emit_u8(0x48u8); b.emit_u8(0x09u8); b.emit_u8(0xC8u8) }
+pub fn X64Buf.xor_rax_rcx(mut b: X64Buf) { b.emit_u8(0x48u8); b.emit_u8(0x31u8); b.emit_u8(0xC8u8) }
+
+pub fn X64Buf.idiv_rax_rcx_guarded(mut b: X64Buf, want_rem: bool) {
+    // test rcx, rcx; jne ok; xor eax, eax; jmp done; ok: cqo; idiv rcx; [mov rax, rdx]; done:
+    let l_ok = b.new_label()
+    let l_done = b.new_label()
+    b.emit_u8(0x48u8); b.emit_u8(0x85u8); b.emit_u8(0xC9u8)
+    b.jcc(Cond64.Ne, l_ok)
+    b.emit_u8(0x31u8); b.emit_u8(0xC0u8)
+    b.jmp(l_done)
+    b.bind(l_ok)
+    b.emit_u8(0x48u8); b.emit_u8(0x99u8)
+    b.emit_u8(0x48u8); b.emit_u8(0xF7u8); b.emit_u8(0xF9u8)
+    if want_rem {
+        b.emit_u8(0x48u8); b.emit_u8(0x89u8); b.emit_u8(0xD0u8)
+    }
+    b.bind(l_done)
+}
+
+pub fn X64Buf.cmp_setcc_rax_rcx(mut b: X64Buf, cc: Cond64) {
+    // cmp rax, rcx; setcc al; movzx rax, al
+    b.emit_u8(0x48u8); b.emit_u8(0x39u8); b.emit_u8(0xC8u8)
+    b.emit_u8(0x0Fu8); b.emit_u8(0x90u8 + cc.code()); b.emit_u8(0xC0u8)
+    b.emit_u8(0x48u8); b.emit_u8(0x0Fu8); b.emit_u8(0xB6u8); b.emit_u8(0xC0u8)
+}
+
+pub fn X64Buf.test_rax(mut b: X64Buf) {
+    b.emit_u8(0x48u8); b.emit_u8(0x85u8); b.emit_u8(0xC0u8)
+}
+
+pub fn X64Buf.jmp(mut b: X64Buf, lbl: u32) {
+    b.emit_u8(0xE9u8)
+    b.fixups.push((b.bytes.len(), lbl))
+    b.emit_u32(0u32)
+}
+
+pub fn X64Buf.jcc(mut b: X64Buf, cc: Cond64, lbl: u32) {
+    b.emit_u8(0x0Fu8); b.emit_u8(0x80u8 + cc.code())
+    b.fixups.push((b.bytes.len(), lbl))
+    b.emit_u32(0u32)
+}
+
+pub fn X64Buf.finish(mut b: X64Buf) -> Result<Vec<u8>, str> {
+    for fx in b.fixups {
+        let pos = fx.0
+        let target = b.labels[fx.1.to_u64()]
+        if target < 0i64 { return .Err("unbound JIT label") }
+        let rel = (target - (pos.to_i64() + 4i64)).to_i32().to_u32()
+        b.bytes[pos] = (rel & 0xFFu32).to_u8()
+        b.bytes[pos + 1u64] = ((rel >> 8u32) & 0xFFu32).to_u8()
+        b.bytes[pos + 2u64] = ((rel >> 16u32) & 0xFFu32).to_u8()
+        b.bytes[pos + 3u64] = ((rel >> 24u32) & 0xFFu32).to_u8()
+    }
+    .Ok(b.bytes.clone())
+}

@@ -1,0 +1,16 @@
+namespace calc_vba_ir
+
+test "bind and verify VBA SumTo function" {
+    let src = "Option Explicit\r\nFunction SumTo(ByVal n As Long) As Long\r\n  Dim i As Long, total As Long\r\n  total = 0\r\n  For i = 1 To n\r\n    total = total + i\r\n  Next i\r\n  SumTo = total\r\nEnd Function\r\n"
+    let m = calc_vba_syntax.parse_module("M", src).ok() ?? { assert false; return }
+    let procs = bind_module(m).ok() ?? { assert false; return }
+    assert procs.len() == 1u64
+    assert procs[0u64].name == "SUMTO"
+    assert verify_proc(procs[0u64]) is .Ok(true)
+}
+
+test "Option Explicit rejects undeclared variable" {
+    let src = "Option Explicit\r\nSub Bad()\r\n  ghostVar = 42\r\nEnd Sub\r\n"
+    let m = calc_vba_syntax.parse_module("M", src).ok() ?? { assert false; return }
+    assert bind_module(m) is .Err(.UndeclaredVariable)
+}

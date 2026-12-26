@@ -1,0 +1,79 @@
+namespace calc_addins
+
+// Safe XLL add-in host layer. Enforces Review C-13: refuses unsafe `InPlace` third-party
+// DLL loading — only isolated surrogate execution is permitted unless explicitly audited.
+
+extern service XllNative {
+    fn abi_size() -> u32 = "bc_xll_abi_size"
+}
+
+@derive(Copy, Eq, Show)
+pub enum AddinLoadMode {
+    Disabled
+    Surrogate
+    InPlace
+}
+
+@derive(Copy, Eq, Show)
+pub enum AddinError {
+    InPlaceRefused
+    DisabledByPolicy
+    UntrustedSource
+    InvalidSignature
+    PathTraversal
+    UnsupportedRuntime
+}
+
+@derive(Eq, Show)
+pub struct XllExport {
+    pub excel_name: str
+    pub export_name: str
+    pub type_text: str
+}
+
+/// Review C-13: refuse `InPlace` loading for untrusted/default add-in sessions.
+pub fn check_load_mode(mode: AddinLoadMode, motw: calc_security.MarkOfTheWeb) -> Result<AddinLoadMode, AddinError> {
+    if motw.is_untrusted() { return .Err(.UntrustedSource) }
+    match mode {
+        .Disabled => .Err(.DisabledByPolicy)
+        .InPlace => .Err(.InPlaceRefused)
+        .Surrogate => .Ok(.Surrogate)
+    }
+}
+
+/// Public XLL `XLOPER12` wire conversion tag roundtrip (`NUM`, `STR`, `BOOL`, `ERR`, `NIL`, `MISS`).
+@derive(Eq, Show)
+pub enum XlOper12 {
+    Num { v: f64 }
+    Str { s: str }
+    Bool { b: bool }
+    Err { code: i32 }
+    Missing
+    Nil
+}
+
+pub fn xloper_to_cell(op: XlOper12) -> calc_value.CellValue {
+    match op {
+        .Num { v } => calc_value.val_num(v)
+        .Str { s } => calc_value.val_text(s.clone())
+        .Bool { b } => calc_value.val_bool(b)
+        .Err { code } => .Error { e: calc_value.ExcelError.from_code(code) ?? .Value }
+        .Missing => .Missing
+        .Nil => .Empty
+    }
+}
+
+pub fn cell_to_xloper(cv: calc_value.CellValue) -> XlOper12 {
+    match cv {
+        .Number { v } => .Num { v }
+        .Text { s } => .Str { s: s.clone() }
+        .Bool { b } => .Bool { b }
+        .Error { e } => .Err { code: e.code() }
+        .Missing => .Missing
+        _ => .Nil
+    }
+}
+
+pub fn xloper12_abi_size() -> u32 needs { XllNative } {
+    XllNative.abi_size()
+}

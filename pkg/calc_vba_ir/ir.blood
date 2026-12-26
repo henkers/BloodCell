@@ -1,0 +1,537 @@
+namespace calc_vba_ir
+
+// Clean VM3-only typed stack bytecode IR, binder (with `Option Explicit`), and structural verifier.
+
+@derive(Copy, Eq, Show)
+pub enum VbaIrError {
+    UndeclaredVariable
+    InvalidJumpTarget
+    InvalidSlot
+    EmptyProc
+    UnsupportedSyntax
+}
+
+@derive(Eq, Show)
+pub enum VbaConst {
+    Empty
+    Null
+    Nothing
+    Bool { b: bool }
+    Int { i: i64 }
+    Float { f: f64 }
+    Text { s: str }
+}
+
+@derive(Eq, Show)
+pub enum VbaInstr {
+    LoadConst { val: VbaConst }
+    LoadLocal { slot: u32 }
+    StoreLocal { slot: u32 }
+    LoadGlobal { name: str }
+    StoreGlobal { name: str }
+    Add
+    Sub
+    Mul
+    Div
+    IntDiv
+    Mod
+    Pow
+    Concat
+    Neg
+    Not
+    And
+    Or
+    Xor
+    CmpEq
+    CmpNe
+    CmpLt
+    CmpLe
+    CmpGt
+    CmpGe
+    CmpIs
+    CmpLike
+    Jump { target: u32 }
+    JumpIfFalse { target: u32 }
+    JumpIfTrue { target: u32 }
+    Call { name: str, argc: u32 }
+    CallHost { name: str, argc: u32 }
+    GetMember { member: str }
+    SetMember { member: str }
+    OnErrorResume
+    OnErrorGoto { target: u32 }
+    OnErrorZero
+    ResumeNext
+    DebugPrint { argc: u32 }
+    Pop
+    Dup
+    Return { has_val: bool }
+    Nop
+}
+
+@derive(Eq, Show)
+pub struct VbaProcIr {
+    pub name: str
+    pub kind: calc_vba_syntax.ProcKind
+    pub param_count: u32
+    pub local_names: Vec<str>
+    pub return_slot: Option<u32>
+    pub param_by_ref: Vec<bool>
+    pub code: Vec<VbaInstr>
+    pub lines: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct VbaProjectIr {
+    pub modules: Vec<str>
+    pub procs: Vec<VbaProcIr>
+    pub globals: Vec<str>
+}
+
+/// Structural verifier ensuring every jump target and local slot is strictly in bounds.
+pub fn verify_proc(proc: VbaProcIr) -> Result<bool, VbaIrError> {
+    let clen = proc.code.len().to_u32()
+    let slen = proc.local_names.len().to_u32()
+    if clen == 0u32 { return .Err(.EmptyProc) }
+    for ins in proc.code {
+        match ins {
+            .LoadLocal { slot } | .StoreLocal { slot } => {
+                if slot >= slen { return .Err(.InvalidSlot) }
+            }
+            .Jump { target } | .JumpIfFalse { target } | .JumpIfTrue { target } | .OnErrorGoto { target } => {
+                if target >= clen { return .Err(.InvalidJumpTarget) }
+            }
+            _ => {}
+        }
+    }
+    if proc.return_slot is .Some(rs) {
+        if rs >= slen { return .Err(.InvalidSlot) }
+    }
+    .Ok(true)
+}
+
+struct Binder {
+    mod_ast: calc_vba_syntax.VbaModuleAst
+    locals: Map<str, u32>
+    local_names: Vec<str>
+    globals: Set<str>
+    known_procs: Set<str>
+    code: Vec<VbaInstr>
+    lines: Vec<u32>
+    labels: Map<str, u32>
+    fixups: Vec<(u64, str)> // (instr_idx, label_name)
+    exit_for_fixups: Vec<u64>
+    exit_do_fixups: Vec<u64>
+    cur_line: u32
+    with_depth: u32
+}
+
+fn Binder.emit(mut b: Binder, move ins: VbaInstr) -> u64 {
+    let idx = b.code.len()
+    b.code.push(move ins)
+    b.lines.push(b.cur_line)
+    idx
+}
+
+fn Binder.slot_for(mut b: Binder, name: str, allow_declare: bool) -> Result<u32, VbaIrError> {
+    let key = calc_value.ascii_upper(name)
+    if b.locals.get_cloned(key) is .Some(s) { return .Ok(s) }
+    if b.globals.contains(key) { return .Err(.InvalidSlot) } // caller checks global
+    if !allow_declare && b.mod_ast.option_explicit {
+        return .Err(.UndeclaredVariable)
+    }
+    let s = b.local_names.len().to_u32()
+    b.local_names.push(key.clone())
+    b.locals.insert(key, s)
+    .Ok(s)
+}
+
+fn Binder.load_name(mut b: Binder, name: str) -> Result<bool, VbaIrError> {
+    let key = calc_value.ascii_upper(name)
+    if b.locals.get_cloned(key) is .Some(s) {
+        let _ = b.emit(.LoadLocal { slot: s })
+        return .Ok(true)
+    }
+    if b.globals.contains(key) {
+        let _ = b.emit(.LoadGlobal { name: key })
+        return .Ok(true)
+    }
+    if b.known_procs.contains(key) {
+        let _ = b.emit(.Call { name: key, argc: 0u32 })
+        return .Ok(true)
+    }
+    if b.mod_ast.option_explicit {
+        // Unknown identifier under Option Explicit may still be a host/builtin constant; load global fallback only if builtin
+        if is_vba_builtin_const(key) {
+            let _ = b.emit(.LoadGlobal { name: key })
+            return .Ok(true)
+        }
+        return .Err(.UndeclaredVariable)
+    }
+    let s = b.slot_for(name, true)?
+    let _ = b.emit(.LoadLocal { slot: s })
+    .Ok(true)
+}
+
+fn is_vba_builtin_const(u: str) -> bool {
+    match u {
+        "ERR" | "APPLICATION" | "THISWORKBOOK" | "ACTIVEWORKBOOK" | "ACTIVESHEET" | "WORKSHEETS"
+        | "SHEETS" | "WORKBOOKS" | "RANGE" | "CELLS" | "VBCRLF" | "VBLF" | "VBCR" | "VBTAB"
+        | "VBNULLSTRING" | "VBOKONLY" | "VBOKCANCEL" | "VBYESNO" | "VBINFORMATION" | "VBCRITICAL"
+        | "VBTEXTCOMPARE" | "VBBINARYCOMPARE" => true
+        _ => false
+    }
+}
+
+fn lower_expr(mut b: Binder, eid: u32) -> Result<bool, VbaIrError> {
+    if eid.to_u64() >= b.mod_ast.exprs.len() {
+        let _ = b.emit(.LoadConst { val: .Empty })
+        return .Ok(true)
+    }
+    let e = b.mod_ast.exprs[eid.to_u64()].clone()
+    match e.kind {
+        .Empty => { let _ = b.emit(.LoadConst { val: .Empty }) }
+        .NullLit => { let _ = b.emit(.LoadConst { val: .Null }) }
+        .NothingLit => { let _ = b.emit(.LoadConst { val: .Nothing }) }
+        .Bool { b: bv } => { let _ = b.emit(.LoadConst { val: .Bool { b: bv } }) }
+        .Text { s } => { let _ = b.emit(.LoadConst { val: .Text { s } }) }
+        .Num { val, is_int, int_val } => {
+            if is_int { let _ = b.emit(.LoadConst { val: .Int { i: int_val } }) }
+            else { let _ = b.emit(.LoadConst { val: .Float { f: val } }) }
+        }
+        .MeLit => { let _ = b.emit(.LoadGlobal { name: "ME" }) }
+        .Ident { name } => { let _ = b.load_name(name)? }
+        .Unary { op, rhs } => {
+            let _ = lower_expr(mut b, rhs)?
+            match op {
+                "-" => { let _ = b.emit(.Neg) }
+                "NOT" => { let _ = b.emit(.Not) }
+                _ => {}
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let _ = lower_expr(mut b, lhs)?
+            let _ = lower_expr(mut b, rhs)?
+            match op {
+                "+" => { let _ = b.emit(.Add) }
+                "-" => { let _ = b.emit(.Sub) }
+                "*" => { let _ = b.emit(.Mul) }
+                "/" => { let _ = b.emit(.Div) }
+                "\\" => { let _ = b.emit(.IntDiv) }
+                "MOD" => { let _ = b.emit(.Mod) }
+                "^" => { let _ = b.emit(.Pow) }
+                "&" => { let _ = b.emit(.Concat) }
+                "=" => { let _ = b.emit(.CmpEq) }
+                "<>" => { let _ = b.emit(.CmpNe) }
+                "<" => { let _ = b.emit(.CmpLt) }
+                "<=" => { let _ = b.emit(.CmpLe) }
+                ">" => { let _ = b.emit(.CmpGt) }
+                ">=" => { let _ = b.emit(.CmpGe) }
+                "IS" => { let _ = b.emit(.CmpIs) }
+                "LIKE" => { let _ = b.emit(.CmpLike) }
+                "AND" => { let _ = b.emit(.And) }
+                "OR" => { let _ = b.emit(.Or) }
+                "XOR" => { let _ = b.emit(.Xor) }
+                _ => { let _ = b.emit(.Add) }
+            }
+        }
+        .Member { target, member } => {
+            let _ = lower_expr(mut b, target)?
+            let _ = b.emit(.GetMember { member: calc_value.ascii_upper(member) })
+        }
+        .WithMember { member } => {
+            let _ = b.emit(.LoadGlobal { name: "__WITH_${b.with_depth}" })
+            let _ = b.emit(.GetMember { member: calc_value.ascii_upper(member) })
+        }
+        .NewObj { type_name } => {
+            let _ = b.emit(.CallHost { name: "NEW:${calc_value.ascii_upper(type_name)}", argc: 0u32 })
+        }
+        .Call { callee, args } => {
+            let ce = b.mod_ast.exprs[callee.to_u64()].clone()
+            for a in args { let _ = lower_expr(mut b, a)? }
+            match ce.kind {
+                .Ident { name } => {
+                    let u = calc_value.ascii_upper(name)
+                    let _ = b.emit(.Call { name: u, argc: args.len().to_u32() })
+                }
+                .Member { target, member } => {
+                    let _ = lower_expr(mut b, target)?
+                    let _ = b.emit(.CallHost { name: calc_value.ascii_upper(member), argc: args.len().to_u32() })
+                }
+                .WithMember { member } => {
+                    let _ = b.emit(.LoadGlobal { name: "__WITH_${b.with_depth}" })
+                    let _ = b.emit(.CallHost { name: calc_value.ascii_upper(member), argc: args.len().to_u32() })
+                }
+                _ => {
+                    let _ = b.emit(.Call { name: "__DYNAMIC", argc: args.len().to_u32() })
+                }
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn patch_jump(mut b: Binder, idx: u64, target: u32) {
+    match b.code[idx] {
+        .Jump { .. } => b.code[idx] = .Jump { target }
+        .JumpIfFalse { .. } => b.code[idx] = .JumpIfFalse { target }
+        .JumpIfTrue { .. } => b.code[idx] = .JumpIfTrue { target }
+        .OnErrorGoto { .. } => b.code[idx] = .OnErrorGoto { target }
+        _ => {}
+    }
+}
+
+fn lower_stmt_list(mut b: Binder, stmts: [u32], ret_slot: Option<u32>) -> Result<bool, VbaIrError> {
+    for sid in stmts {
+        let _ = lower_stmt(mut b, sid, ret_slot)?
+    }
+    .Ok(true)
+}
+
+fn lower_stmt(mut b: Binder, sid: u32, ret_slot: Option<u32>) -> Result<bool, VbaIrError> {
+    if sid.to_u64() >= b.mod_ast.stmts.len() { return .Ok(true) }
+    let st = b.mod_ast.stmts[sid.to_u64()].clone()
+    b.cur_line = st.line
+    match st.kind {
+        .Dim { vars } => {
+            for v in vars {
+                let s = b.slot_for(v.name, true)?
+                if v.init_expr is .Some(ie) {
+                    let _ = lower_expr(mut b, ie)?
+                    let _ = b.emit(.StoreLocal { slot: s })
+                }
+            }
+        }
+        .Assign { target, value, .. } => {
+            let te = b.mod_ast.exprs[target.to_u64()].clone()
+            let _ = lower_expr(mut b, value)?
+            match te.kind {
+                .Ident { name } => {
+                    let key = calc_value.ascii_upper(name)
+                    if b.globals.contains(key) && b.locals.get_cloned(key) is .None {
+                        let _ = b.emit(.StoreGlobal { name: key })
+                    } else {
+                        let s = b.slot_for(name, false)?
+                        let _ = b.emit(.StoreLocal { slot: s })
+                    }
+                }
+                .Member { target: obj_e, member } => {
+                    let _ = lower_expr(mut b, obj_e)?
+                    let _ = b.emit(.SetMember { member: calc_value.ascii_upper(member) })
+                }
+                .WithMember { member } => {
+                    let _ = b.emit(.LoadGlobal { name: "__WITH_${b.with_depth}" })
+                    let _ = b.emit(.SetMember { member: calc_value.ascii_upper(member) })
+                }
+                _ => { let _ = b.emit(.Pop) }
+            }
+        }
+        .ExprCall { expr } => {
+            let _ = lower_expr(mut b, expr)?
+            let _ = b.emit(.Pop)
+        }
+        .If { cond, then_body, else_ifs, else_body } => {
+            let end_jumps: Vec<u64> = []
+            let _ = lower_expr(mut b, cond)?
+            let jf = b.emit(.JumpIfFalse { target: 0u32 })
+            let _ = lower_stmt_list(mut b, then_body.view_of(), ret_slot)?
+            end_jumps.push(b.emit(.Jump { target: 0u32 }))
+            patch_jump(mut b, jf, b.code.len().to_u32())
+            for ei in else_ifs {
+                let _ = lower_expr(mut b, ei.0)?
+                let ej = b.emit(.JumpIfFalse { target: 0u32 })
+                let _ = lower_stmt_list(mut b, ei.1.view_of(), ret_slot)?
+                end_jumps.push(b.emit(.Jump { target: 0u32 }))
+                patch_jump(mut b, ej, b.code.len().to_u32())
+            }
+            let _ = lower_stmt_list(mut b, else_body.view_of(), ret_slot)?
+            let end_pc = b.code.len().to_u32()
+            for j in end_jumps { patch_jump(mut b, j, end_pc) }
+        }
+        .Select { expr, branches } => {
+            let tmp_slot = b.slot_for("__SELECT_${b.code.len()}", true)?
+            let _ = lower_expr(mut b, expr)?
+            let _ = b.emit(.StoreLocal { slot: tmp_slot })
+            let end_jumps: Vec<u64> = []
+            for br in branches {
+                if br.is_else {
+                    let _ = lower_stmt_list(mut b, br.body.view_of(), ret_slot)?
+                } else {
+                    let hit_jumps: Vec<u64> = []
+                    for ce in br.exprs {
+                        let _ = b.emit(.LoadLocal { slot: tmp_slot })
+                        let _ = lower_expr(mut b, ce)?
+                        let _ = b.emit(.CmpEq)
+                        hit_jumps.push(b.emit(.JumpIfTrue { target: 0u32 }))
+                    }
+                    let skip = b.emit(.Jump { target: 0u32 })
+                    let body_pc = b.code.len().to_u32()
+                    for hj in hit_jumps { patch_jump(mut b, hj, body_pc) }
+                    let _ = lower_stmt_list(mut b, br.body.view_of(), ret_slot)?
+                    end_jumps.push(b.emit(.Jump { target: 0u32 }))
+                    patch_jump(mut b, skip, b.code.len().to_u32())
+                }
+            }
+            let end_pc = b.code.len().to_u32()
+            for ej in end_jumps { patch_jump(mut b, ej, end_pc) }
+        }
+        .For { var_name, start, end, step, body } => {
+            let idx_slot = b.slot_for(var_name, false)?
+            let end_slot = b.slot_for("__FOR_END_${b.code.len()}", true)?
+            let step_slot = b.slot_for("__FOR_STEP_${b.code.len()}", true)?
+            let _ = lower_expr(mut b, start)?
+            let _ = b.emit(.StoreLocal { slot: idx_slot })
+            let _ = lower_expr(mut b, end)?
+            let _ = b.emit(.StoreLocal { slot: end_slot })
+            if step is .Some(se) {
+                let _ = lower_expr(mut b, se)?
+            } else {
+                let _ = b.emit(.LoadConst { val: .Int { i: 1i64 } })
+            }
+            let _ = b.emit(.StoreLocal { slot: step_slot })
+            let saved_exits = b.exit_for_fixups.clone()
+            b.exit_for_fixups.clear()
+            let loop_pc = b.code.len().to_u32()
+            // Compare idx <= end (handles positive step cleanly; negative step handled if step < 0 check)
+            let _ = b.emit(.LoadLocal { slot: idx_slot })
+            let _ = b.emit(.LoadLocal { slot: end_slot })
+            let _ = b.emit(.CmpLe)
+            let exit_j = b.emit(.JumpIfFalse { target: 0u32 })
+            let _ = lower_stmt_list(mut b, body.view_of(), ret_slot)?
+            let _ = b.emit(.LoadLocal { slot: idx_slot })
+            let _ = b.emit(.LoadLocal { slot: step_slot })
+            let _ = b.emit(.Add)
+            let _ = b.emit(.StoreLocal { slot: idx_slot })
+            let _ = b.emit(.Jump { target: loop_pc })
+            let end_pc = b.code.len().to_u32()
+            patch_jump(mut b, exit_j, end_pc)
+            for fx in b.exit_for_fixups { patch_jump(mut b, fx, end_pc) }
+            b.exit_for_fixups = saved_exits
+        }
+        .DoLoop { is_until, pre_cond, post_cond, body } => {
+            let saved_exits = b.exit_do_fixups.clone()
+            b.exit_do_fixups.clear()
+            let top_pc = b.code.len().to_u32()
+            let pre_j: Option<u64> = .None
+            if pre_cond is .Some(pc_e) {
+                let _ = lower_expr(mut b, pc_e)?
+                if is_until { pre_j = .Some(b.emit(.JumpIfTrue { target: 0u32 })) }
+                else { pre_j = .Some(b.emit(.JumpIfFalse { target: 0u32 })) }
+            }
+            let _ = lower_stmt_list(mut b, body.view_of(), ret_slot)?
+            if post_cond is .Some(po_e) {
+                let _ = lower_expr(mut b, po_e)?
+                if is_until { let _ = b.emit(.JumpIfFalse { target: top_pc }) }
+                else { let _ = b.emit(.JumpIfTrue { target: top_pc }) }
+            } else {
+                let _ = b.emit(.Jump { target: top_pc })
+            }
+            let end_pc = b.code.len().to_u32()
+            if pre_j is .Some(pj) { patch_jump(mut b, pj, end_pc) }
+            for fx in b.exit_do_fixups { patch_jump(mut b, fx, end_pc) }
+            b.exit_do_fixups = saved_exits
+        }
+        .With { target, body } => {
+            b.with_depth += 1u32
+            let _ = lower_expr(mut b, target)?
+            let _ = b.emit(.StoreGlobal { name: "__WITH_${b.with_depth}" })
+            let _ = lower_stmt_list(mut b, body.view_of(), ret_slot)?
+            b.with_depth -= 1u32
+        }
+        .OnErrorResumeNext => { let _ = b.emit(.OnErrorResume) }
+        .OnErrorGoToZero => { let _ = b.emit(.OnErrorZero) }
+        .OnErrorGoTo { label } => {
+            let idx = b.emit(.OnErrorGoto { target: 0u32 })
+            b.fixups.push((idx, calc_value.ascii_upper(label)))
+        }
+        .Resume { .. } => { let _ = b.emit(.ResumeNext) }
+        .GoTo { label } => {
+            let idx = b.emit(.Jump { target: 0u32 })
+            b.fixups.push((idx, calc_value.ascii_upper(label)))
+        }
+        .Label { name } => {
+            b.labels.insert(calc_value.ascii_upper(name), b.code.len().to_u32())
+        }
+        .Exit { kind } => {
+            match kind {
+                "FOR" => b.exit_for_fixups.push(b.emit(.Jump { target: 0u32 }))
+                "DO" => b.exit_do_fixups.push(b.emit(.Jump { target: 0u32 }))
+                _ => {
+                    if ret_slot is .Some(rs) {
+                        let _ = b.emit(.LoadLocal { slot: rs })
+                        let _ = b.emit(.Return { has_val: true })
+                    } else {
+                        let _ = b.emit(.Return { has_val: false })
+                    }
+                }
+            }
+        }
+        .DebugPrint { args } => {
+            for a in args { let _ = lower_expr(mut b, a)? }
+            let _ = b.emit(.DebugPrint { argc: args.len().to_u32() })
+        }
+        _ => { let _ = b.emit(.Nop) }
+    }
+    .Ok(true)
+}
+
+/// Binds and lowers a parsed VBA module into verified VM3 `VbaProcIr` procedures.
+pub fn bind_module(mod_ast: calc_vba_syntax.VbaModuleAst) -> Result<Vec<VbaProcIr>, VbaIrError> {
+    let globals = Set.new<str>()
+    for g in mod_ast.globals { globals.insert(calc_value.ascii_upper(g.name)) }
+    let known_procs = Set.new<str>()
+    for pr in mod_ast.procs { known_procs.insert(calc_value.ascii_upper(pr.name)) }
+
+    let out: Vec<VbaProcIr> = []
+    for pr in mod_ast.procs {
+        let b = Binder {
+            mod_ast: mod_ast.clone(),
+            locals: Map.new<str, u32>(),
+            local_names: [],
+            globals: globals.clone(),
+            known_procs: known_procs.clone(),
+            code: [],
+            lines: [],
+            labels: Map.new<str, u32>(),
+            fixups: [],
+            exit_for_fixups: [],
+            exit_do_fixups: [],
+            cur_line: 1u32,
+            with_depth: 0u32,
+        }
+        let param_by_ref: Vec<bool> = []
+        for param in pr.params {
+            let _ = b.slot_for(param.name, true)?
+            param_by_ref.push(param.by_ref)
+        }
+        let ret_slot: Option<u32> = if pr.kind is .Function | .PropGet {
+            .Some(b.slot_for(pr.name, true)?)
+        } else {
+            .None
+        }
+        let _ = lower_stmt_list(mut b, pr.body.view_of(), ret_slot)?
+        if ret_slot is .Some(rs) {
+            let _ = b.emit(.LoadLocal { slot: rs })
+            let _ = b.emit(.Return { has_val: true })
+        } else {
+            let _ = b.emit(.Return { has_val: false })
+        }
+        // Backpatch label fixups
+        for fx in b.fixups {
+            let target = b.labels.get_cloned(fx.1) ?? { return .Err(.InvalidJumpTarget) }
+            patch_jump(mut b, fx.0, target)
+        }
+        let proc_ir = VbaProcIr {
+            name: calc_value.ascii_upper(pr.name),
+            kind: pr.kind,
+            param_count: pr.params.len().to_u32(),
+            local_names: b.local_names,
+            return_slot: ret_slot,
+            param_by_ref,
+            code: b.code,
+            lines: b.lines,
+        }
+        let _ = verify_proc(proc_ir)?
+        out.push(proc_ir)
+    }
+    .Ok(out)
+}

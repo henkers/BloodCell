@@ -1,0 +1,412 @@
+namespace calc_vba_vm
+
+// Explicit state-machine VM3 bytecode interpreter with cooperative parking (`YieldHostCall`,
+// `YieldFormShow`) — eliminates `corosensei` fiber UB (Review C-27) while remaining 100%
+// pure Blood (`caps: []`, zero unsafe, WASM32-clean).
+
+@derive(Copy, Eq, Show)
+pub enum ErrorMode {
+    Break
+    ResumeNext
+    GoToLabel { target: u32 }
+}
+
+pub struct VmFrame {
+    pub proc_idx: u64
+    pub pc: u32
+    pub locals: Vec<Variant>
+    pub err_mode: ErrorMode
+    pub caller_dest: bool
+}
+
+@derive(Eq, Show)
+pub enum VmOutcome {
+    Done { value: Variant }
+    YieldHostCall { target_handle: u64, member: str, args: Vec<Variant> }
+    YieldFormShow { form_name: str }
+    RuntimeError { number: i32, description: str }
+}
+
+pub struct VmState {
+    pub procs: Vec<calc_vba_ir.VbaProcIr>
+    pub globals: Map<str, Variant>
+    pub frames: Vec<VmFrame>
+    pub stack: Vec<Variant>
+    pub err: VbaErrObj
+    pub hal: VbaHal
+    pub steps_run: u64
+    pub step_budget: u64
+    pub parked: bool
+}
+
+pub fn VmState.new(move procs: Vec<calc_vba_ir.VbaProcIr>, move hal: VbaHal, step_budget: u64) -> VmState {
+    let globals = Map.new<str, Variant>()
+    globals.insert("VBCRLF", .Text { s: "\r\n" })
+    globals.insert("VBLF", .Text { s: "\n" })
+    globals.insert("VBCR", .Text { s: "\r" })
+    globals.insert("VBTAB", .Text { s: "\t" })
+    globals.insert("VBNULLSTRING", .Text { s: "" })
+    globals.insert("VBOKONLY", .Long { i: 0i32 })
+    globals.insert("VBOKCANCEL", .Long { i: 1i32 })
+    globals.insert("VBYESNO", .Long { i: 4i32 })
+    globals.insert("APPLICATION", .Object { handle: 0u64 })
+    globals.insert("THISWORKBOOK", .Object { handle: 0u64 })
+    globals.insert("ACTIVEWORKBOOK", .Object { handle: 0u64 })
+    VmState {
+        procs,
+        globals,
+        frames: [],
+        stack: [],
+        err: VbaErrObj { number: 0i32, description: "", source: "" },
+        hal,
+        steps_run: 0u64,
+        step_budget,
+        parked: false,
+    }
+}
+
+fn find_proc_idx(procs: [calc_vba_ir.VbaProcIr], name: str) -> Option<u64> {
+    let u = calc_value.ascii_upper(name)
+    for i in 0u64..procs.len {
+        if procs[i].name == u { return .Some(i) }
+    }
+    .None
+}
+
+fn make_frame(proc: calc_vba_ir.VbaProcIr, proc_idx: u64, args: [Variant]) -> VmFrame {
+    let locals: Vec<Variant> = []
+    for i in 0u64..proc.local_names.len() {
+        if i < args.len { locals.push(args[i].clone()) }
+        else { locals.push(.Empty) }
+    }
+    VmFrame { proc_idx, pc: 0u32, locals, err_mode: .Break, caller_dest: false }
+}
+
+pub fn VmState.start_call(mut vm: VmState, proc_name: str, args: [Variant]) -> Result<bool, VmOutcome> {
+    let .Some(idx) = find_proc_idx(vm.procs.view_of(), proc_name) else {
+        return .Err(.RuntimeError { number: 35i32, description: "Sub or Function not defined: ${proc_name}" })
+    }
+    vm.frames.clear()
+    vm.stack.clear()
+    vm.err.clear()
+    vm.steps_run = 0u64
+    vm.parked = false
+    vm.frames.push(make_frame(vm.procs[idx], idx, args))
+    .Ok(true)
+}
+
+/// Resumes a cooperatively parked VM after the host fulfilled `YieldHostCall` or `YieldFormShow`.
+pub fn VmState.resume_with(mut vm: VmState, move value: Variant) -> VmOutcome {
+    if vm.parked {
+        vm.stack.push(move value)
+        vm.parked = false
+    }
+    vm.run()
+}
+
+fn raise_or_handle(mut vm: VmState, number: i32, desc: str) -> Option<VmOutcome> {
+    vm.err.number = number
+    vm.err.description = desc.clone()
+    let flen = vm.frames.len()
+    if flen == 0u64 { return .Some(.RuntimeError { number, description: desc.clone() }) }
+    let fi = flen - 1u64
+    match vm.frames[fi].err_mode {
+        .ResumeNext => .None
+        .GoToLabel { target } => {
+            vm.frames[fi].pc = target
+            .None
+        }
+        .Break => .Some(.RuntimeError { number, description: desc.clone() })
+    }
+}
+
+fn pop_v(mut vm: VmState) -> Variant {
+    vm.stack.pop() catch { _ => .Empty }
+}
+
+fn is_float_pair(a: Variant, b: Variant) -> bool {
+    (a is .Double { .. } | .Date { .. } | .Currency { .. }) || (b is .Double { .. } | .Date { .. } | .Currency { .. })
+}
+
+pub fn VmState.run(mut vm: VmState) -> VmOutcome {
+    loop {
+        if vm.frames.len() == 0u64 {
+            return .Done { value: pop_v(mut vm) }
+        }
+        if vm.steps_run >= vm.step_budget {
+            return .RuntimeError { number: 18i32, description: "VBA step budget exceeded" }
+        }
+        vm.steps_run += 1u64
+        let fi = vm.frames.len() - 1u64
+        let pidx = vm.frames[fi].proc_idx
+        let pc = vm.frames[fi].pc
+        if pc.to_u64() >= vm.procs[pidx].code.len() {
+            let _ = vm.frames.pop() catch { _ => break }
+            continue
+        }
+        let ins = vm.procs[pidx].code[pc.to_u64()].clone()
+        vm.frames[fi].pc = pc + 1u32
+
+        match ins {
+            .LoadConst { val } => vm.stack.push(Variant.from_ir_const(val))
+            .LoadLocal { slot } => {
+                let v = if slot.to_u64() < vm.frames[fi].locals.len() { vm.frames[fi].locals[slot.to_u64()].clone() } else { Variant.Empty }
+                vm.stack.push(v)
+            }
+            .StoreLocal { slot } => {
+                let v = pop_v(mut vm)
+                if slot.to_u64() < vm.frames[fi].locals.len() {
+                    vm.frames[fi].locals[slot.to_u64()] = v
+                }
+            }
+            .LoadGlobal { name } => {
+                if name == "ERR" {
+                    vm.stack.push(.Long { i: vm.err.number })
+                } else {
+                    vm.stack.push(vm.globals.get_cloned(name) ?? .Empty)
+                }
+            }
+            .StoreGlobal { name } => {
+                let v = pop_v(mut vm)
+                vm.globals.insert(name, v)
+            }
+            .Add => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                if is_float_pair(a, b) { vm.stack.push(.Double { f: a.to_f64() + b.to_f64() }) }
+                else { vm.stack.push(.LongLong { i: a.to_i64() + b.to_i64() }) }
+            }
+            .Sub => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                if is_float_pair(a, b) { vm.stack.push(.Double { f: a.to_f64() - b.to_f64() }) }
+                else { vm.stack.push(.LongLong { i: a.to_i64() - b.to_i64() }) }
+            }
+            .Mul => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                if is_float_pair(a, b) { vm.stack.push(.Double { f: a.to_f64() * b.to_f64() }) }
+                else { vm.stack.push(.LongLong { i: a.to_i64() * b.to_i64() }) }
+            }
+            .Div => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                let bv = b.to_f64()
+                if bv == 0.0 {
+                    if raise_or_handle(mut vm, 11i32, "Division by zero") is .Some(out) { return out }
+                    vm.stack.push(.Error { code: 2007i32 })
+                } else {
+                    vm.stack.push(.Double { f: a.to_f64() / bv })
+                }
+            }
+            .IntDiv => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                let bi = b.to_i64()
+                if bi == 0i64 {
+                    if raise_or_handle(mut vm, 11i32, "Division by zero") is .Some(out) { return out }
+                    vm.stack.push(.LongLong { i: 0i64 })
+                } else {
+                    vm.stack.push(.LongLong { i: a.to_i64() / bi })
+                }
+            }
+            .Mod => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                let bi = b.to_i64()
+                if bi == 0i64 {
+                    if raise_or_handle(mut vm, 11i32, "Division by zero") is .Some(out) { return out }
+                    vm.stack.push(.LongLong { i: 0i64 })
+                } else {
+                    vm.stack.push(.LongLong { i: a.to_i64() % bi })
+                }
+            }
+            .Pow => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                vm.stack.push(.Double { f: std.f64.pow(a.to_f64(), b.to_f64()) })
+            }
+            .Concat => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                let s = a.to_str()
+                s.push(b.to_str())
+                vm.stack.push(.Text { s })
+            }
+            .Neg => {
+                let a = pop_v(mut vm)
+                if a is .Double { f } { vm.stack.push(.Double { f: -f }) }
+                else { vm.stack.push(.LongLong { i: -a.to_i64() }) }
+            }
+            .Not => {
+                let a = pop_v(mut vm)
+                if a is .Bool { b } { vm.stack.push(.Bool { b: !b }) }
+                else { vm.stack.push(.LongLong { i: a.to_i64() ^ -1i64 }) }
+            }
+            .And => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                if a is .Bool { b: ab } && b is .Bool { b: bb } { vm.stack.push(.Bool { b: ab && bb }) }
+                else { vm.stack.push(.LongLong { i: a.to_i64() & b.to_i64() }) }
+            }
+            .Or => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                if a is .Bool { b: ab } && b is .Bool { b: bb } { vm.stack.push(.Bool { b: ab || bb }) }
+                else { vm.stack.push(.LongLong { i: a.to_i64() | b.to_i64() }) }
+            }
+            .Xor => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                if a is .Bool { b: ab } && b is .Bool { b: bb } { vm.stack.push(.Bool { b: ab != bb }) }
+                else { vm.stack.push(.LongLong { i: a.to_i64() ^ b.to_i64() }) }
+            }
+            .CmpEq => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                let eq = match (a, b) {
+                    (.Text { s: x }, .Text { s: y }) => x == y
+                    (.Bool { b: x }, .Bool { b: y }) => x == y
+                    _ => a.to_f64() == b.to_f64()
+                }
+                vm.stack.push(.Bool { b: eq })
+            }
+            .CmpNe => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                let eq = match (a, b) {
+                    (.Text { s: x }, .Text { s: y }) => x == y
+                    (.Bool { b: x }, .Bool { b: y }) => x == y
+                    _ => a.to_f64() == b.to_f64()
+                }
+                vm.stack.push(.Bool { b: !eq })
+            }
+            .CmpLt => { let b = pop_v(mut vm); let a = pop_v(mut vm); vm.stack.push(.Bool { b: a.to_f64() < b.to_f64() }) }
+            .CmpLe => { let b = pop_v(mut vm); let a = pop_v(mut vm); vm.stack.push(.Bool { b: a.to_f64() <= b.to_f64() }) }
+            .CmpGt => { let b = pop_v(mut vm); let a = pop_v(mut vm); vm.stack.push(.Bool { b: a.to_f64() > b.to_f64() }) }
+            .CmpGe => { let b = pop_v(mut vm); let a = pop_v(mut vm); vm.stack.push(.Bool { b: a.to_f64() >= b.to_f64() }) }
+            .CmpIs => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                let same = match (a, b) {
+                    (.Nothing, .Nothing) => true
+                    (.Object { handle: x }, .Object { handle: y }) => x == y
+                    _ => false
+                }
+                vm.stack.push(.Bool { b: same })
+            }
+            .CmpLike => {
+                let b = pop_v(mut vm); let a = pop_v(mut vm)
+                vm.stack.push(.Bool { b: a.to_str().contains(b.to_str()) })
+            }
+            .Jump { target } => vm.frames[fi].pc = target
+            .JumpIfFalse { target } => {
+                let c = pop_v(mut vm)
+                if !c.to_bool() { vm.frames[fi].pc = target }
+            }
+            .JumpIfTrue { target } => {
+                let c = pop_v(mut vm)
+                if c.to_bool() { vm.frames[fi].pc = target }
+            }
+            .Call { name, argc } => {
+                let rev: Vec<Variant> = []
+                for _ in 0u32..argc { rev.push(pop_v(mut vm)) }
+                let args: Vec<Variant> = []
+                let i = rev.len()
+                while i > 0u64 { i -= 1u64; args.push(rev[i].clone()) }
+
+                if call_stdlib(name, args.view_of()) is .Some(res) {
+                    vm.stack.push(res)
+                } else if name == "MSGBOX" {
+                    let msg = if args.len() > 0u64 { args[0u64].to_str() } else { "" }
+                    vm.hal.messages.push(msg)
+                    vm.stack.push(.Long { i: 1i32 })
+                } else if name == "SHOWFORM" {
+                    let fnm = if args.len() > 0u64 { args[0u64].to_str() } else { "UserForm1" }
+                    vm.parked = true
+                    return .YieldFormShow { form_name: fnm }
+                } else if find_proc_idx(vm.procs.view_of(), name) is .Some(target_idx) {
+                    if vm.frames.len() >= 128u64 {
+                        if raise_or_handle(mut vm, 28i32, "Out of stack space") is .Some(out) { return out }
+                    } else {
+                        vm.frames.push(make_frame(vm.procs[target_idx], target_idx, args.view_of()))
+                    }
+                } else {
+                    // Cooperative park for host-provided WorksheetFunction / Excel Application calls
+                    vm.parked = true
+                    return .YieldHostCall { target_handle: 0u64, member: name, args }
+                }
+            }
+            .CallHost { name, argc } => {
+                let target = pop_v(mut vm)
+                let rev: Vec<Variant> = []
+                for _ in 0u32..argc { rev.push(pop_v(mut vm)) }
+                let args: Vec<Variant> = []
+                let i = rev.len()
+                while i > 0u64 { i -= 1u64; args.push(rev[i].clone()) }
+                if name == "CLEAR" {
+                    vm.err.clear()
+                    vm.stack.push(.Empty)
+                } else if name == "RAISE" {
+                    let en = if args.len() >= 1u64 { args[0u64].to_i64().to_i32() } else { 5i32 }
+                    let ed = if args.len() >= 3u64 { args[2u64].to_str() } else { "Runtime error ${en}" }
+                    if raise_or_handle(mut vm, en, ed) is .Some(out) { return out }
+                    vm.stack.push(.Empty)
+                } else {
+                    let th = if target is .Object { handle } { handle } else { 0u64 }
+                    vm.parked = true
+                    return .YieldHostCall { target_handle: th, member: name, args }
+                }
+            }
+            .GetMember { member } => {
+                let target = pop_v(mut vm)
+                if member == "NUMBER" && vm.err.number != 0i32 {
+                    vm.stack.push(.Long { i: vm.err.number })
+                } else if member == "DESCRIPTION" && !vm.err.description.is_empty() {
+                    vm.stack.push(.Text { s: vm.err.description.clone() })
+                } else {
+                    let th = match target { .Object { handle } => handle, _ => 0u64 }
+                    vm.parked = true
+                    return .YieldHostCall { target_handle: th, member, args: [] }
+                }
+            }
+            .SetMember { member } => {
+                let target = pop_v(mut vm)
+                let val = pop_v(mut vm)
+                let th = match target { .Object { handle } => handle, _ => 0u64 }
+                vm.parked = true
+                return .YieldHostCall { target_handle: th, member: "PUT:${member}", args: [val] }
+            }
+            .OnErrorResume => vm.frames[fi].err_mode = .ResumeNext
+            .OnErrorZero => { vm.frames[fi].err_mode = .Break; vm.err.clear() }
+            .OnErrorGoto { target } => vm.frames[fi].err_mode = .GoToLabel { target }
+            .ResumeNext => vm.err.clear()
+            .DebugPrint { argc } => {
+                let parts: Vec<str> = []
+                for _ in 0u32..argc { parts.push(pop_v(mut vm).to_str()) }
+                let line = ""
+                let i = parts.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if !line.is_empty() { line.push(" ") }
+                    line.push(parts[i])
+                }
+                vm.hal.write_log(line)
+            }
+            .Pop => { let _ = pop_v(mut vm) }
+            .Dup => {
+                let v = pop_v(mut vm)
+                vm.stack.push(v.clone())
+                vm.stack.push(v)
+            }
+            .Return { has_val } => {
+                let ret_v = if has_val { pop_v(mut vm) } else { Variant.Empty }
+                let _ = vm.frames.pop() catch { _ => return .Done { value: ret_v } }
+                if vm.frames.len() == 0u64 {
+                    return .Done { value: ret_v }
+                }
+                vm.stack.push(ret_v)
+            }
+            .Nop => {}
+        }
+    }
+    .Done { value: .Empty }
+}
+
+/// Runs a parsed & bound VBA procedure straight through using a sandboxed HAL.
+pub fn run_proc_i64(procs: [calc_vba_ir.VbaProcIr], name: str, args: [Variant]) -> Result<i64, VmOutcome> {
+    let pv: Vec<calc_vba_ir.VbaProcIr> = []
+    for p in procs { pv.push(p.clone()) }
+    let vm = VmState.new(move pv, VbaHal.sandboxed(.Guarded), 1_000_000u64)
+    let _ = vm.start_call(name, args)?
+    match vm.run() {
+        .Done { value } => .Ok(value.to_i64())
+        other => .Err(other)
+    }
+}

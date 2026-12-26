@@ -1,0 +1,12 @@
+/// `calc_vba_ir`: Pure-Blood VBA binder (`Option Explicit`, local slot assignment,
+/// proc/UDT tables), typed CFG stack bytecode IR, and structural `verify()` pass.
+/// Clean VM3-only architecture with zero VM2 residue.
+Package {
+    name: "calc_vba_ir"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_vba_syntax" }
+    ]
+}

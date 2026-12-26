@@ -1,0 +1,59 @@
+namespace calc_vba_vm
+
+test "VM3 executes SumTo, recursion, On Error Resume Next, and stdlib" {
+    let src = "Option Explicit\r\nFunction SumTo(ByVal n As Long) As Long\r\n  Dim i As Long, t As Long\r\n  t = 0\r\n  For i = 1 To n\r\n    t = t + i\r\n  Next i\r\n  SumTo = t\r\nEnd Function\r\nFunction SafeDiv(ByVal a As Double, ByVal b As Double) As Double\r\n  On Error Resume Next\r\n  SafeDiv = a / b\r\nEnd Function\r\nFunction Fib(ByVal n As Long) As Long\r\n  If n <= 1 Then\r\n    Fib = n\r\n  Else\r\n    Fib = Fib(n - 1) + Fib(n - 2)\r\n  End If\r\nEnd Function\r\n"
+    let m = calc_vba_syntax.parse_module("M", src).ok() ?? { assert false; return }
+    let procs = calc_vba_ir.bind_module(m).ok() ?? { assert false; return }
+    assert run_proc_i64(procs.view_of(), "SumTo", [.LongLong { i: 100i64 }]) is .Ok(5050i64)
+    assert run_proc_i64(procs.view_of(), "Fib", [.LongLong { i: 10i64 }]) is .Ok(55i64)
+
+    let vm = VmState.new(procs, VbaHal.sandboxed(.Guarded), 100_000u64)
+    let _ = vm.start_call("SafeDiv", [.Double { f: 10.0 }, .Double { f: 0.0 }]).ok() ?? { assert false; return }
+    assert vm.run() is .Done { .. }
+    assert vm.err.number == 11i32
+
+    assert call_stdlib("UCase", [.Text { s: "abc" }]) is .Some(.Text { s: "ABC" })
+    assert call_stdlib("Left", [.Text { s: "BloodCell" }, .Long { i: 5i32 }]) is .Some(.Text { s: "Blood" })
+    assert call_stdlib("REGEXMATCH", [.Text { s: "cell-42" }, .Text { s: "[0-9]+" }]) is .Some(.Bool { b: true })
+}
+
+test "VM3 cooperative parking (Review C-27) yields and resumes without fibers" {
+    let src = "Function AskHost() As Long\r\n  AskHost = HostVal() + 2\r\nEnd Function\r\n"
+    let m = calc_vba_syntax.parse_module("M", src).ok() ?? { assert false; return }
+    let procs = calc_vba_ir.bind_module(m).ok() ?? { assert false; return }
+    let vm = VmState.new(procs, VbaHal.sandboxed(.Guarded), 10_000u64)
+    let _ = vm.start_call("AskHost", []).ok() ?? { assert false; return }
+    let out1 = vm.run()
+    assert out1 is .YieldHostCall { member: "HOSTVAL", .. }
+    let out2 = vm.resume_with(.LongLong { i: 40i64 })
+    if out2 is .Done { value } { assert value.to_i64() == 42i64 } else { assert false }
+}
+
+test "VbaHal blocks traversal and disabled macros" {
+    let off = VbaHal.sandboxed(.Off)
+    assert off.read_sandbox_text("data.txt") is .Err(_)
+    let g = VbaHal.sandboxed(.Guarded)
+    assert g.read_sandbox_text("../secret") is .Err(_)
+    g.files.insert("ok.txt", "hello")
+    assert g.read_sandbox_text("ok.txt") is .Ok("hello")
+}
+
+test "real DnaCalc .xlsm corpus loads, extracts, and parses" {
+    let base = "/home/antigravity/DnaCalc/DnaCalc/crates/calc-vba/tests/corpus/inbook"
+    let files: Vec<str> = ["dna-simple.xlsm", "oxvba-controlflow.xlsm", "oxvba-error-handling.xlsm"]
+    let budgets = calc_security.LoadBudgets.default()
+    provide { std.sys.SystemFs } {
+        for fnm in files {
+            let bytes = (try std.sys.Fs.read("${base}/${fnm}")).ok() ?? { assert false; return }
+            let doc = calc_doc.read_xlsx(bytes.view_of(), budgets).ok() ?? { assert false; return }
+            assert doc.vba.has_vba
+            let mods = calc_vba_syntax.extract_vba_modules(doc.vba.raw_bin.view_of(), budgets).ok() ?? { assert false; return }
+            assert mods.len() >= 1u64
+            let parsed_ok: u64 = 0u64
+            for md in mods {
+                if calc_vba_syntax.parse_module(md.name, md.source) is .Ok(_) { parsed_ok += 1u64 }
+            }
+            assert parsed_ok >= 1u64
+        }
+    }
+}

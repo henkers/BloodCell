@@ -1,0 +1,48 @@
+namespace calc_vba_vm
+
+// Capability-injected Host Abstraction Layer (`VbaHal`) for VBA runtime.
+// Enforces `calc_security.MacroSecurity`, `MarkOfTheWeb`, and traversal-safe path checks —
+// zero ambient filesystem, network, process, or shell access inside `calc_vba_vm`.
+
+pub struct VbaHal {
+    pub macro_policy: calc_security.MacroSecurity
+    pub files: Map<str, str>
+    pub log: Vec<str>
+    pub messages: Vec<str>
+}
+
+pub fn VbaHal.sandboxed(policy: calc_security.MacroSecurity) -> VbaHal {
+    VbaHal {
+        macro_policy: policy,
+        files: Map.new<str, str>(),
+        log: [],
+        messages: [],
+    }
+}
+
+pub fn VbaHal.allow_guarded(h: VbaHal) -> bool {
+    !(h.macro_policy is .Off)
+}
+
+pub fn VbaHal.allow_unguarded(h: VbaHal) -> bool {
+    h.macro_policy is .Unguarded
+}
+
+/// Validates a relative path against traversal, absolute paths, drive letters, and NUL bytes.
+pub fn VbaHal.read_sandbox_text(h: VbaHal, path: str) -> Result<str, str> {
+    if !h.allow_guarded() { return .Err("macro filesystem access blocked by policy") }
+    if calc_security.validate_relative_path(path) is .Err(_) {
+        return .Err("path traversal or absolute path blocked")
+    }
+    let key = calc_security.normalize_mac_path(path)
+    match h.files.get_cloned(key) {
+        .Some(txt) => .Ok(txt)
+        .None => .Err("file not found in sandbox")
+    }
+}
+
+pub fn VbaHal.write_log(mut h: VbaHal, line: str) {
+    if h.log.len() < 4096u64 {
+        h.log.push(line.clone())
+    }
+}

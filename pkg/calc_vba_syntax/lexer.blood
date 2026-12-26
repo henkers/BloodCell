@@ -1,0 +1,192 @@
+namespace calc_vba_syntax
+
+// Case-insensitive VBA tokenizer handling line continuations (` _`), `""` string escapes,
+// `&H`/`&O` integer literals, `'`/`Rem` comments, statement separators (`:`), and `#date#`.
+
+@derive(Copy, Eq, Show)
+pub enum TokKind {
+    Ident
+    Str
+    Int
+    Float
+    Sym
+    Newline
+    Eof
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokKind
+    pub text: str
+    pub line: u32
+}
+
+fn is_alpha(ch: u8) -> bool {
+    (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 95u8
+}
+
+fn is_digit(ch: u8) -> bool {
+    ch >= 48u8 && ch <= 57u8
+}
+
+fn is_hex(ch: u8) -> bool {
+    is_digit(ch) || (ch >= 65u8 && ch <= 70u8) || (ch >= 97u8 && ch <= 102u8)
+}
+
+fn slice_str(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || lo >= b.len { return "" }
+    let e = if hi < b.len { hi } else { b.len }
+    (try std.text.from_utf8_slice(b[lo..e])).ok() ?? ""
+}
+
+pub fn tokenize(src: str) -> Vec<Token> {
+    let b: [u8] = src
+    let out: Vec<Token> = []
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let at_line_start = true
+
+    while i < b.len {
+        let ch = b[i]
+        // Spaces / tabs
+        if ch == 32u8 || ch == 9u8 {
+            i += 1u64
+            continue
+        }
+        // Line continuation: `_` followed by optional spaces + newline
+        if ch == 95u8 && (i + 1u64 < b.len) {
+            let j = i + 1u64
+            while j < b.len && (b[j] == 32u8 || b[j] == 9u8) { j += 1u64 }
+            if j < b.len && (b[j] == 10u8 || b[j] == 13u8) {
+                if b[j] == 13u8 && j + 1u64 < b.len && b[j + 1u64] == 10u8 { i = j + 2u64 } else { i = j + 1u64 }
+                line += 1u32
+                continue
+            }
+        }
+        // Newlines
+        if ch == 10u8 || ch == 13u8 {
+            if ch == 13u8 && i + 1u64 < b.len && b[i + 1u64] == 10u8 { i += 2u64 } else { i += 1u64 }
+            out.push(Token { kind: .Newline, text: "\n", line })
+            line += 1u32
+            at_line_start = true
+            continue
+        }
+        // Single-quote comment
+        if ch == 39u8 {
+            while i < b.len && b[i] != 10u8 && b[i] != 13u8 { i += 1u64 }
+            continue
+        }
+        // String literal with "" escape
+        if ch == 34u8 {
+            i += 1u64
+            let s = ""
+            while i < b.len {
+                if b[i] == 34u8 {
+                    if i + 1u64 < b.len && b[i + 1u64] == 34u8 {
+                        s.push("\"")
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    s.push_byte(b[i])
+                    i += 1u64
+                }
+            }
+            out.push(Token { kind: .Str, text: s, line })
+            at_line_start = false
+            continue
+        }
+        // Date literal #...# or preprocessor #If ... skip line
+        if ch == 35u8 {
+            if at_line_start {
+                while i < b.len && b[i] != 10u8 && b[i] != 13u8 { i += 1u64 }
+                continue
+            }
+            i += 1u64
+            let st = i
+            while i < b.len && b[i] != 35u8 && b[i] != 10u8 { i += 1u64 }
+            let dtxt = slice_str(b, st, i)
+            if i < b.len && b[i] == 35u8 { i += 1u64 }
+            out.push(Token { kind: .Str, text: dtxt, line })
+            at_line_start = false
+            continue
+        }
+        // Hex / Octal literal `&H...`, `&O...`
+        if ch == 38u8 && i + 1u64 < b.len && (b[i + 1u64] == 72u8 || b[i + 1u64] == 104u8 || b[i + 1u64] == 79u8 || b[i + 1u64] == 111u8) {
+            let is_h = b[i + 1u64] == 72u8 || b[i + 1u64] == 104u8
+            i += 2u64
+            let st = i
+            while i < b.len && is_hex(b[i]) { i += 1u64 }
+            let digits = slice_str(b, st, i)
+            if i < b.len && (b[i] == 38u8 || b[i] == 37u8) { i += 1u64 }
+            let radix: u8 = if is_h { 16u8 } else { 8u8 }
+            let val = std.num.parse_u64_radix(digits, radix) catch { _ => 0u64 }
+            out.push(Token { kind: .Int, text: "${val}", line })
+            at_line_start = false
+            continue
+        }
+        // Numbers
+        if is_digit(ch) || (ch == 46u8 && i + 1u64 < b.len && is_digit(b[i + 1u64])) {
+            let st = i
+            let is_flt = false
+            while i < b.len && is_digit(b[i]) { i += 1u64 }
+            if i < b.len && b[i] == 46u8 {
+                is_flt = true
+                i += 1u64
+                while i < b.len && is_digit(b[i]) { i += 1u64 }
+            }
+            if i < b.len && (b[i] == 69u8 || b[i] == 101u8 || b[i] == 68u8 || b[i] == 100u8) {
+                is_flt = true
+                i += 1u64
+                if i < b.len && (b[i] == 43u8 || b[i] == 45u8) { i += 1u64 }
+                while i < b.len && is_digit(b[i]) { i += 1u64 }
+            }
+            let txt = slice_str(b, st, i)
+            // Strip VBA type suffixes `%`, `&`, `!`, `#`, `@`, `^`
+            if i < b.len && (b[i] == 37u8 || b[i] == 38u8 || b[i] == 33u8 || b[i] == 35u8 || b[i] == 64u8 || b[i] == 94u8) {
+                if b[i] == 33u8 || b[i] == 35u8 || b[i] == 64u8 { is_flt = true }
+                i += 1u64
+            }
+            out.push(Token { kind: if is_flt { .Float } else { .Int }, text: txt, line })
+            at_line_start = false
+            continue
+        }
+        // Identifiers / keywords
+        if is_alpha(ch) {
+            let st = i
+            while i < b.len && (is_alpha(b[i]) || is_digit(b[i])) { i += 1u64 }
+            let word = slice_str(b, st, i)
+            // Consume optional string type suffix `$`
+            if i < b.len && b[i] == 36u8 { word.push("$"); i += 1u64 }
+            // Consume numeric type suffix on identifiers (e.g. x%, n&)
+            else if i < b.len && (b[i] == 37u8 || b[i] == 38u8 || b[i] == 35u8 || b[i] == 64u8) {
+                i += 1u64
+            }
+            if at_line_start && calc_value.ascii_eq_ci(word, "REM") {
+                while i < b.len && b[i] != 10u8 && b[i] != 13u8 { i += 1u64 }
+                continue
+            }
+            out.push(Token { kind: .Ident, text: word, line })
+            at_line_start = false
+            continue
+        }
+        // Two-char symbols
+        if i + 1u64 < b.len {
+            let s2 = slice_str(b, i, i + 2u64)
+            if s2 == "<=" || s2 == ">=" || s2 == "<>" || s2 == ":=" {
+                out.push(Token { kind: .Sym, text: s2, line })
+                i += 2u64
+                at_line_start = false
+                continue
+            }
+        }
+        let s1 = slice_str(b, i, i + 1u64)
+        out.push(Token { kind: .Sym, text: s1, line })
+        if ch == 58u8 { at_line_start = true } else { at_line_start = false }
+        i += 1u64
+    }
+    out.push(Token { kind: .Eof, text: "", line })
+    out
+}

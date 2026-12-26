@@ -1,0 +1,39 @@
+namespace calc_addins
+
+test "XLL Review C-13 InPlace refusal, XLOPER12 roundtrip, and C shim ABI" {
+    assert check_load_mode(.InPlace, .None) is .Err(.InPlaceRefused)
+    assert check_load_mode(.Disabled, .None) is .Err(.DisabledByPolicy)
+    assert check_load_mode(.Surrogate, .ZoneIdentifier { zone_id: 3u32 }) is .Err(.UntrustedSource)
+    assert check_load_mode(.Surrogate, .None) is .Ok(.Surrogate)
+
+    let orig = calc_value.val_num(123.5)
+    let back = xloper_to_cell(cell_to_xloper(orig))
+    if back is .Number { v } { assert v == 123.5 } else { assert false }
+
+    provide { XllNative } {
+        assert xloper12_abi_size() >= 12u32
+    }
+}
+
+test "surrogate RPC Review C-03 frame roundtrip and JS seam honesty" {
+    let f = SurrogateFrame {
+        version: SURROGATE_PROTO_VER,
+        seq: 7u64,
+        op: .InvokeUdf,
+        payload: [65u8, 66u8, 67u8],
+    }
+    let enc = encode_surrogate_frame(f).ok() ?? { assert false; return }
+    let dec = decode_surrogate_frame(enc.view_of()).ok() ?? { assert false; return }
+    assert dec.seq == 7u64
+    assert dec.op is .InvokeUdf
+    assert dec.payload.len() == 3u64
+
+    let bad = enc.clone()
+    bad[0u64] = 99u8
+    assert decode_surrogate_frame(bad.view_of()) is .Err(.InvalidSignature)
+
+    let js = JsAddinHost.new()
+    assert js.validate_manifest_url("https://addins.example/app.xml") is .Ok(_)
+    assert js.validate_manifest_url("javascript:alert(1)") is .Err(.UntrustedSource)
+    assert js.eval_udf("MYJS", []) is .NotModeled { .. }
+}

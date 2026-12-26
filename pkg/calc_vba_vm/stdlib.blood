@@ -1,0 +1,279 @@
+namespace calc_vba_vm
+
+// Core VBA runtime standard library (math, string, conversion, inspection, array, date,
+// budgeted `pkg/regex` match helper, and `Err` object state).
+
+pub struct VbaErrObj {
+    pub number: i32
+    pub description: str
+    pub source: str
+}
+
+pub fn VbaErrObj.clear(mut e: VbaErrObj) {
+    e.number = 0i32
+    e.description = ""
+    e.source = ""
+}
+
+fn slice_u8(s: str, lo: u64, hi: u64) -> str {
+    let b: [u8] = s
+    if lo >= hi || lo >= b.len { return "" }
+    let e = if hi < b.len { hi } else { b.len }
+    (try std.text.from_utf8_slice(b[lo..e])).ok() ?? ""
+}
+
+fn str_replace_all(hay: str, needle: str, rep: str) -> str {
+    if needle.is_empty() { return hay.clone() }
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let out = ""
+    let i: u64 = 0u64
+    while i < hb.len {
+        if i + nb.len <= hb.len {
+            let eq = true
+            for j in 0u64..nb.len {
+                if hb[i + j] != nb[j] { eq = false; break }
+            }
+            if eq {
+                out.push(rep)
+                i += nb.len
+                continue
+            }
+        }
+        out.push_byte(hb[i])
+        i += 1u64
+    }
+    out
+}
+
+fn str_find(hay: str, needle: str, start_1: i64) -> i64 {
+    if needle.is_empty() { return if start_1 >= 1i64 { start_1 } else { 1i64 } }
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let st: u64 = if start_1 > 1i64 { (start_1 - 1i64).to_u64() } else { 0u64 }
+    if st + nb.len > hb.len { return 0i64 }
+    let i = st
+    while i + nb.len <= hb.len {
+        let eq = true
+        for j in 0u64..nb.len {
+            if hb[i + j] != nb[j] { eq = false; break }
+        }
+        if eq { return (i + 1u64).to_i64() }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Evaluates built-in VBA stdlib functions. Returns `.None` if `name` is not a builtin.
+pub fn call_stdlib(name: str, args: [Variant]) -> Option<Variant> {
+    let u = calc_value.ascii_upper(name)
+    match u {
+        "LEN" => {
+            if args.len < 1u64 { return .Some(.Long { i: 0i32 }) }
+            let b: [u8] = args[0u64].to_str()
+            .Some(.Long { i: b.len.to_i32() })
+        }
+        "LEFT" | "LEFT$" => {
+            if args.len < 2u64 { return .Some(.Text { s: "" }) }
+            let s = args[0u64].to_str()
+            let n = args[1u64].to_i64()
+            if n <= 0i64 { return .Some(.Text { s: "" }) }
+            .Some(.Text { s: slice_u8(s, 0u64, n.to_u64()) })
+        }
+        "RIGHT" | "RIGHT$" => {
+            if args.len < 2u64 { return .Some(.Text { s: "" }) }
+            let s = args[0u64].to_str()
+            let sb: [u8] = s
+            let n = args[1u64].to_i64()
+            if n <= 0i64 { return .Some(.Text { s: "" }) }
+            let nu = n.to_u64()
+            let st = if nu >= sb.len { 0u64 } else { sb.len - nu }
+            .Some(.Text { s: slice_u8(s, st, sb.len) })
+        }
+        "MID" | "MID$" => {
+            if args.len < 2u64 { return .Some(.Text { s: "" }) }
+            let s = args[0u64].to_str()
+            let sb: [u8] = s
+            let st1 = args[1u64].to_i64()
+            let st = if st1 > 1i64 { (st1 - 1i64).to_u64() } else { 0u64 }
+            let hi = if args.len >= 3u64 {
+                let n = args[2u64].to_i64()
+                if n <= 0i64 { st } else { st + n.to_u64() }
+            } else { sb.len }
+            .Some(.Text { s: slice_u8(s, st, hi) })
+        }
+        "INSTR" => {
+            if args.len == 2u64 {
+                .Some(.Long { i: str_find(args[0u64].to_str(), args[1u64].to_str(), 1i64).to_i32() })
+            } else if args.len >= 3u64 {
+                .Some(.Long { i: str_find(args[1u64].to_str(), args[2u64].to_str(), args[0u64].to_i64()).to_i32() })
+            } else { .Some(.Long { i: 0i32 }) }
+        }
+        "REPLACE" => {
+            if args.len < 3u64 { return .Some(.Text { s: "" }) }
+            .Some(.Text { s: str_replace_all(args[0u64].to_str(), args[1u64].to_str(), args[2u64].to_str()) })
+        }
+        "TRIM" | "TRIM$" | "LTRIM" | "LTRIM$" | "RTRIM" | "RTRIM$" => {
+            if args.len < 1u64 { return .Some(.Text { s: "" }) }
+            .Some(.Text { s: args[0u64].to_str().trim() })
+        }
+        "UCASE" | "UCASE$" => {
+            if args.len < 1u64 { return .Some(.Text { s: "" }) }
+            .Some(.Text { s: calc_value.ascii_upper(args[0u64].to_str()) })
+        }
+        "LCASE" | "LCASE$" => {
+            if args.len < 1u64 { return .Some(.Text { s: "" }) }
+            let sb: [u8] = args[0u64].to_str()
+            let out = ""
+            for ch in sb { out.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }) }
+            .Some(.Text { s: out })
+        }
+        "SPACE" | "SPACE$" => {
+            let n = if args.len >= 1u64 { args[0u64].to_i64() } else { 0i64 }
+            let out = ""
+            let lim = if n < 0i64 { 0i64 } else if n > 65536i64 { 65536i64 } else { n }
+            for _ in 0i64..lim { out.push(" ") }
+            .Some(.Text { s: out })
+        }
+        "CHR" | "CHR$" => {
+            let c = if args.len >= 1u64 { args[0u64].to_i64() } else { 0i64 }
+            let out = ""
+            if c >= 0i64 && c <= 127i64 { out.push_byte(c.to_u8()) }
+            .Some(.Text { s: out })
+        }
+        "ASC" => {
+            if args.len < 1u64 { return .Some(.Long { i: 0i32 }) }
+            let sb: [u8] = args[0u64].to_str()
+            if sb.len == 0u64 { .Some(.Long { i: 0i32 }) } else { .Some(.Long { i: sb[0u64].to_i32() }) }
+        }
+        "STRCOMP" => {
+            if args.len < 2u64 { return .Some(.Long { i: 0i32 }) }
+            let a = args[0u64].to_str()
+            let b = args[1u64].to_str()
+            let mode = if args.len >= 3u64 { args[2u64].to_i64() } else { 0i64 }
+            let lhs = if mode == 1i64 { calc_value.ascii_upper(a) } else { a }
+            let rhs = if mode == 1i64 { calc_value.ascii_upper(b) } else { b }
+            if lhs == rhs { .Some(.Long { i: 0i32 }) }
+            else if lhs < rhs { .Some(.Long { i: -1i32 }) }
+            else { .Some(.Long { i: 1i32 }) }
+        }
+        "SPLIT" => {
+            if args.len < 1u64 { return .Some(.Array { items: [], lower: 0i64 }) }
+            let hay = args[0u64].to_str()
+            let del = if args.len >= 2u64 { args[1u64].to_str() } else { " " }
+            let items: Vec<Variant> = []
+            if del.is_empty() {
+                items.push(.Text { s: hay })
+            } else {
+                let hb: [u8] = hay
+                let db: [u8] = del
+                let start: u64 = 0u64
+                let i: u64 = 0u64
+                while i + db.len <= hb.len {
+                    let eq = true
+                    for j in 0u64..db.len { if hb[i + j] != db[j] { eq = false; break } }
+                    if eq {
+                        items.push(.Text { s: slice_u8(hay, start, i) })
+                        i += db.len
+                        start = i
+                    } else {
+                        i += 1u64
+                    }
+                }
+                items.push(.Text { s: slice_u8(hay, start, hb.len) })
+            }
+            .Some(.Array { items, lower: 0i64 })
+        }
+        "JOIN" => {
+            if args.len < 1u64 { return .Some(.Text { s: "" }) }
+            let del = if args.len >= 2u64 { args[1u64].to_str() } else { " " }
+            if args[0u64] is .Array { items, .. } {
+                let out = ""
+                for idx in 0u64..items.len() {
+                    if idx > 0u64 { out.push(del) }
+                    out.push(items[idx].to_str())
+                }
+                return .Some(.Text { s: out })
+            }
+            .Some(.Text { s: args[0u64].to_str() })
+        }
+        "ABS" => .Some(.Double { f: (if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }).abs() })
+        "INT" => .Some(.Double { f: (if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }).floor() })
+        "FIX" => .Some(.Double { f: (if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }).trunc() })
+        "SGN" => {
+            let x = if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }
+            .Some(.Long { i: if x > 0.0 { 1i32 } else if x < 0.0 { -1i32 } else { 0i32 } })
+        }
+        "SQR" => .Some(.Double { f: std.f64.sqrt(if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }) })
+        "SIN" => .Some(.Double { f: std.f64.sin(if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }) })
+        "COS" => .Some(.Double { f: std.f64.cos(if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }) })
+        "TAN" => .Some(.Double { f: std.f64.tan(if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }) })
+        "ATN" => .Some(.Double { f: std.f64.atan(if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }) })
+        "EXP" => .Some(.Double { f: std.f64.exp(if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }) })
+        "LOG" => .Some(.Double { f: std.f64.ln(if args.len >= 1u64 { args[0u64].to_f64() } else { 1.0 }) })
+        "ROUND" => {
+            let x = if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }
+            let d = if args.len >= 2u64 { args[1u64].to_i64() } else { 0i64 }
+            let mul = std.f64.pow(10.0, d.to_f64())
+            .Some(.Double { f: (x * mul).round() / mul })
+        }
+        "CINT" => .Some(.Int { i: (if args.len >= 1u64 { args[0u64].to_i64() } else { 0i64 }).to_i16() })
+        "CLNG" => .Some(.Long { i: (if args.len >= 1u64 { args[0u64].to_i64() } else { 0i64 }).to_i32() })
+        "CLNGLNG" => .Some(.LongLong { i: if args.len >= 1u64 { args[0u64].to_i64() } else { 0i64 } })
+        "CDBL" | "CSNG" => .Some(.Double { f: if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 } })
+        "CSTR" => .Some(.Text { s: if args.len >= 1u64 { args[0u64].to_str() } else { "" } })
+        "CBOOL" => .Some(.Bool { b: if args.len >= 1u64 { args[0u64].to_bool() } else { false } })
+        "CCUR" => .Some(.Currency { raw: ((if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }) * 10000.0).round().to_i64() })
+        "ISEMPTY" => .Some(.Bool { b: args.len < 1u64 || (args[0u64] is .Empty) })
+        "ISNULL" => .Some(.Bool { b: args.len >= 1u64 && (args[0u64] is .Null) })
+        "ISARRAY" => .Some(.Bool { b: args.len >= 1u64 && (args[0u64] is .Array { .. }) })
+        "ISOBJECT" => .Some(.Bool { b: args.len >= 1u64 && (args[0u64] is .Object { .. } | .Nothing) })
+        "ISNUMERIC" => {
+            if args.len < 1u64 { return .Some(.Bool { b: false }) }
+            let ok = match args[0u64] {
+                .Int { .. } | .Long { .. } | .LongLong { .. } | .Double { .. } | .Currency { .. } | .Empty => true
+                .Text { s } => (std.num.parse_f64(s.trim()) catch { _ => std.f64.NAN }).is_finite()
+                _ => false
+            }
+            .Some(.Bool { b: ok })
+        }
+        "TYPENAME" => .Some(.Text { s: if args.len >= 1u64 { args[0u64].type_name() } else { "Empty" } })
+        "VARTYPE" => .Some(.Long { i: if args.len >= 1u64 { args[0u64].var_type() } else { 0i32 } })
+        "ARRAY" => {
+            let items: Vec<Variant> = []
+            for a in args { items.push(a.clone()) }
+            .Some(.Array { items, lower: 0i64 })
+        }
+        "LBOUND" => {
+            if args.len >= 1u64 && args[0u64] is .Array { lower, .. } { return .Some(.Long { i: lower.to_i32() }) }
+            .Some(.Long { i: 0i32 })
+        }
+        "UBOUND" => {
+            if args.len >= 1u64 && args[0u64] is .Array { items, lower } {
+                return .Some(.Long { i: (lower + items.len().to_i64() - 1i64).to_i32() })
+            }
+            .Some(.Long { i: -1i32 })
+        }
+        "DATESERIAL" => {
+            let y = if args.len >= 1u64 { args[0u64].to_i64() } else { 2000i64 }
+            let m = if args.len >= 2u64 { args[1u64].to_i64() } else { 1i64 }
+            let d = if args.len >= 3u64 { args[2u64].to_i64() } else { 1i64 }
+            let ser = calc_value.ymd_to_serial(y.to_i32(), m.to_i32(), d.to_i32(), .System1900).ok() ?? 0i64
+            .Some(.Date { serial: ser.to_f64() })
+        }
+        "TIMESERIAL" => {
+            let h = if args.len >= 1u64 { args[0u64].to_f64() } else { 0.0 }
+            let m = if args.len >= 2u64 { args[1u64].to_f64() } else { 0.0 }
+            let s = if args.len >= 3u64 { args[2u64].to_f64() } else { 0.0 }
+            .Some(.Date { serial: (h * 3600.0 + m * 60.0 + s) / 86400.0 })
+        }
+        "REGEXMATCH" => {
+            if args.len < 2u64 { return .Some(.Bool { b: false }) }
+            let opts = regex.PcreOptions { case_insensitive: false, need_captures: false }
+            let re = (try regex.compile_pcre_with(args[1u64].to_str(), opts)).ok() ?? { return .Some(.Bool { b: false }) }
+            let matched = (try re.try_is_match(args[0u64].to_str())).ok() ?? false
+            .Some(.Bool { b: matched })
+        }
+        _ => .None
+    }
+}

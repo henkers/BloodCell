@@ -1,0 +1,52 @@
+namespace calc_vba_jit
+
+// Pure-Blood AArch64 (ARM64) machine code encoder modeled on Blood's `compiler/asm/arm64.blood`
+// for cross-target codegen validation and ARM64 ELF64 / Mach-O 64 AOT emission.
+
+pub struct Arm64Buf {
+    pub words: Vec<u32>
+}
+
+pub fn Arm64Buf.new() -> Arm64Buf {
+    Arm64Buf { words: [] }
+}
+
+pub fn Arm64Buf.emit(mut b: Arm64Buf, inst: u32) {
+    b.words.push(inst)
+}
+
+/// `ADD Xd, Xn, Xm`
+pub fn Arm64Buf.add_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32) {
+    b.emit(0x8B000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+/// `SUB Xd, Xn, Xm`
+pub fn Arm64Buf.sub_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32) {
+    b.emit(0xCB000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+/// `MUL Xd, Xn, Xm` (MADD Xd, Xn, Xm, XZR)
+pub fn Arm64Buf.mul_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32) {
+    b.emit(0x9B007C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+/// `MOVZ Xd, imm16`
+pub fn Arm64Buf.movz_x(mut b: Arm64Buf, rd: u32, imm16: u16) {
+    b.emit(0xD2800000u32 | (imm16.to_u32() << 5u32) | (rd & 31u32))
+}
+
+/// `RET` (X30)
+pub fn Arm64Buf.ret(mut b: Arm64Buf) {
+    b.emit(0xD65F03C0u32)
+}
+
+pub fn Arm64Buf.to_bytes(b: Arm64Buf) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.words.len() * 4u64)
+    for w in b.words {
+        out.push((w & 0xFFu32).to_u8())
+        out.push(((w >> 8u32) & 0xFFu32).to_u8())
+        out.push(((w >> 16u32) & 0xFFu32).to_u8())
+        out.push(((w >> 24u32) & 0xFFu32).to_u8())
+    }
+    out
+}

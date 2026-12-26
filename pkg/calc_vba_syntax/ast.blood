@@ -1,0 +1,150 @@
+namespace calc_vba_syntax
+
+// AST types for VBA modules, declarations, statements, and expressions.
+
+pub const MAX_VBA_PARSE_DEPTH: u32 = 128u32
+
+@derive(Copy, Eq, Show)
+pub enum VbaSyntaxError {
+    UnexpectedToken
+    UnterminatedString
+    DepthLimitExceeded
+    MalformedProject
+    BudgetExceeded
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProcKind {
+    Sub
+    Function
+    PropGet
+    PropLet
+    PropSet
+}
+
+@derive(Eq, Show)
+pub struct VbaParam {
+    pub name: str
+    pub by_ref: bool
+    pub is_optional: bool
+    pub type_name: str
+    pub default_expr: Option<u32>
+}
+
+@derive(Eq, Show)
+pub struct VbaField {
+    pub name: str
+    pub type_name: str
+}
+
+@derive(Eq, Show)
+pub struct VbaTypeDef {
+    pub name: str
+    pub fields: Vec<VbaField>
+}
+
+@derive(Eq, Show)
+pub struct VbaVarDecl {
+    pub name: str
+    pub type_name: str
+    pub is_const: bool
+    pub is_array: bool
+    pub init_expr: Option<u32>
+}
+
+@derive(Eq, Show)
+pub struct VbaExpr {
+    pub kind: VbaExprKind
+}
+
+@derive(Eq, Show)
+pub enum VbaExprKind {
+    Empty
+    Num { val: f64, is_int: bool, int_val: i64 }
+    Text { s: str }
+    Bool { b: bool }
+    NullLit
+    NothingLit
+    Ident { name: str }
+    MeLit
+    Unary { op: str, rhs: u32 }
+    Binary { op: str, lhs: u32, rhs: u32 }
+    Member { target: u32, member: str }
+    WithMember { member: str }
+    Call { callee: u32, args: Vec<u32> }
+    NewObj { type_name: str }
+}
+
+@derive(Eq, Show)
+pub struct VbaCaseBranch {
+    pub exprs: Vec<u32>
+    pub is_else: bool
+    pub body: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct VbaStmt {
+    pub kind: VbaStmtKind
+    pub line: u32
+}
+
+@derive(Eq, Show)
+pub enum VbaStmtKind {
+    Dim { vars: Vec<VbaVarDecl> }
+    ReDim { name: str, dims: Vec<u32>, preserve: bool }
+    Assign { target: u32, value: u32, is_set: bool }
+    ExprCall { expr: u32 }
+    If { cond: u32, then_body: Vec<u32>, else_ifs: Vec<(u32, Vec<u32>)>, else_body: Vec<u32> }
+    Select { expr: u32, branches: Vec<VbaCaseBranch> }
+    For { var_name: str, start: u32, end: u32, step: Option<u32>, body: Vec<u32> }
+    ForEach { var_name: str, iter: u32, body: Vec<u32> }
+    DoLoop { is_until: bool, pre_cond: Option<u32>, post_cond: Option<u32>, body: Vec<u32> }
+    With { target: u32, body: Vec<u32> }
+    OnErrorResumeNext
+    OnErrorGoToZero
+    OnErrorGoTo { label: str }
+    Resume { mode: str }
+    GoTo { label: str }
+    Label { name: str }
+    Exit { kind: str }
+    RaiseErr { number: u32, desc: Option<u32> }
+    DebugPrint { args: Vec<u32> }
+    Nop
+}
+
+@derive(Eq, Show)
+pub struct VbaProc {
+    pub name: str
+    pub kind: ProcKind
+    pub is_public: bool
+    pub params: Vec<VbaParam>
+    pub return_type: str
+    pub body: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct VbaModuleAst {
+    pub name: str
+    pub option_explicit: bool
+    pub option_compare_text: bool
+    pub option_base: i64
+    pub types: Vec<VbaTypeDef>
+    pub globals: Vec<VbaVarDecl>
+    pub procs: Vec<VbaProc>
+    pub exprs: Vec<VbaExpr>
+    pub stmts: Vec<VbaStmt>
+}
+
+pub fn VbaModuleAst.new(name: str) -> VbaModuleAst {
+    VbaModuleAst {
+        name: name.clone(),
+        option_explicit: false,
+        option_compare_text: false,
+        option_base: 0i64,
+        types: [],
+        globals: [],
+        procs: [],
+        exprs: [],
+        stmts: [],
+    }
+}

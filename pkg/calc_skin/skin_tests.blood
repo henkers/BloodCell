@@ -1,0 +1,23 @@
+namespace calc_skin
+
+test "all 7 views, Mac PR #2 keymap, file menu, and Formula Microscope IR" {
+    assert all_views().len() == 7u64
+    // Mac uses Cmd, ignores Option key tips, and supports Cmd+Q
+    assert resolve_shortcut(.MacOs, KeyChord { code: 83u8, ctrl: false, meta: true, alt: false, shift: false }) is .SaveWorkbook
+    assert resolve_shortcut(.MacOs, KeyChord { code: 83u8, ctrl: true, meta: false, alt: false, shift: false }) is .None
+    assert resolve_shortcut(.MacOs, KeyChord { code: 0u8, ctrl: false, meta: false, alt: true, shift: false }) is .None
+    assert resolve_shortcut(.MacOs, KeyChord { code: 81u8, ctrl: false, meta: true, alt: false, shift: false }) is .QuitApp
+    // Windows/Linux use Ctrl and support Alt key tips
+    assert resolve_shortcut(.Windows, KeyChord { code: 83u8, ctrl: true, meta: false, alt: false, shift: false }) is .SaveWorkbook
+    assert resolve_shortcut(.Windows, KeyChord { code: 0u8, ctrl: false, meta: false, alt: true, shift: false }) is .ShowKeyTips
+    assert file_menu_items(.MacOs).len() == 5u64
+    assert mac_window_offset(0u32).0 == 80.0 && mac_window_offset(1u32).0 == 104.0
+
+    let sess = calc_host.HostSession.new()
+    let id = calc_host.book_new(mut sess)
+    let book = sess.books.get_cloned(id) ?? { assert false; return }
+    let _ = calc_host.enter_cell(mut book, "A1", "10")
+    let _ = calc_host.enter_cell(mut book, "B1", "=IF(A1>0, A1*2, 999)")
+    let steps = build_microscope(mut book, "B1")
+    assert steps.len() >= 3u64
+}

@@ -1,0 +1,132 @@
+namespace calc_forms
+
+// Cycle- and depth-safe FormScene graph, bounded caches, and overflow-safe PNG IHDR validator.
+
+pub const MAX_FORM_DEPTH: u32 = 64u32
+pub const MAX_FORM_CONTROLS: u64 = 4096u64
+pub const MAX_PNG_DIM: u32 = 16_384u32
+pub const MAX_PNG_PIXELS: u64 = 67_108_864u64 // 64M pixels max
+
+@derive(Copy, Eq, Show)
+pub enum FormError {
+    CycleDetected
+    DepthExceeded
+    TooManyControls
+    InvalidPng
+    PngTooLarge
+    MalformedStream
+    UnsafeIdentifier
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControlKind {
+    Form
+    Frame
+    Label
+    TextBox
+    CommandButton
+    CheckBox
+    OptionButton
+    ComboBox
+    ListBox
+    Image
+}
+
+@derive(Eq, Show)
+pub struct FormNode {
+    pub id: u32
+    pub name: str
+    pub kind: ControlKind
+    pub caption: str
+    pub left: i32
+    pub top: i32
+    pub width: i32
+    pub height: i32
+    pub children: Vec<u32>
+}
+
+pub struct FormScene {
+    pub title: str
+    pub nodes: Vec<FormNode>
+    pub root_id: u32
+    pub image_cache: Map<str, (u32, u32)> // key -> validated (width, height)
+}
+
+pub fn FormScene.new(title: str) -> FormScene {
+    let root = FormNode {
+        id: 0u32,
+        name: title.clone(),
+        kind: .Form,
+        caption: title.clone(),
+        left: 0i32, top: 0i32, width: 400i32, height: 300i32,
+        children: [],
+    }
+    FormScene {
+        title: title.clone(),
+        nodes: [root],
+        root_id: 0u32,
+        image_cache: Map.new<str, (u32, u32)>(),
+    }
+}
+
+pub fn FormScene.add_control(mut s: FormScene, parent_id: u32, move node: FormNode) -> Result<u32, FormError> {
+    if s.nodes.len() >= MAX_FORM_CONTROLS { return .Err(.TooManyControls) }
+    if parent_id.to_u64() >= s.nodes.len() { return .Err(.MalformedStream) }
+    let id = s.nodes.len().to_u32()
+    node.id = id
+    s.nodes.push(move node)
+    s.nodes[parent_id.to_u64()].children.push(id)
+    .Ok(id)
+}
+
+/// Validates scene graph has no cycles and never exceeds `MAX_FORM_DEPTH`.
+pub fn validate_scene(s: FormScene) -> Result<u32, FormError> {
+    let state: Vec<u8> = [] // 0=unvisited, 1=visiting, 2=done
+    for _ in 0u64..s.nodes.len() { state.push(0u8) }
+    if s.nodes.len() == 0u64 { return .Ok(0u32) }
+    let visited = dfs_check(s, s.root_id, 0u32, mut state)?
+    .Ok(visited)
+}
+
+fn dfs_check(s: FormScene, id: u32, depth: u32, mut state: Vec<u8>) -> Result<u32, FormError> {
+    if depth > MAX_FORM_DEPTH { return .Err(.DepthExceeded) }
+    let idx = id.to_u64()
+    if idx >= s.nodes.len() { return .Err(.MalformedStream) }
+    if state[idx] == 1u8 { return .Err(.CycleDetected) }
+    if state[idx] == 2u8 { return .Ok(0u32) }
+    state[idx] = 1u8
+    let count: u32 = 1u32
+    let kids = s.nodes[idx].children.clone()
+    for ch in kids {
+        count += dfs_check(s, ch, depth + 1u32, mut state)?
+    }
+    state[idx] = 2u8
+    .Ok(count)
+}
+
+fn read_u32_be(b: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > b.len { return .None }
+    .Some((b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32())
+}
+
+/// Validates PNG signature and IHDR width/height bounds (32-bit safe, zero pixel-count overflow).
+pub fn validate_png_ihdr(data: [u8]) -> Result<(u32, u32), FormError> {
+    if data.len < 24u64 { return .Err(.InvalidPng) }
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0u64..8u64 {
+        if data[i] != sig[i] { return .Err(.InvalidPng) }
+    }
+    // Chunk type "IHDR" at bytes 12..16
+    if data[12u64] != 73u8 || data[13u64] != 72u8 || data[14u64] != 68u8 || data[15u64] != 82u8 {
+        return .Err(.InvalidPng)
+    }
+    let w = read_u32_be(data, 16u64) ?? { return .Err(.InvalidPng) }
+    let h = read_u32_be(data, 20u64) ?? { return .Err(.InvalidPng) }
+    if w == 0u32 || h == 0u32 { return .Err(.InvalidPng) }
+    if w > MAX_PNG_DIM || h > MAX_PNG_DIM { return .Err(.PngTooLarge) }
+    if w.to_u64() * h.to_u64() > MAX_PNG_PIXELS { return .Err(.PngTooLarge) }
+    .Ok((w, h))
+}

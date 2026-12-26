@@ -1,0 +1,13 @@
+/// `calc_vba_syntax`: Pure-Blood depth-bounded VBA lexer, parser, and `vbaProject.bin`
+/// module extractor reusing `calc_doc`'s single MS-CFB + MS-OVBA codec (`caps: []`, zero unsafe).
+Package {
+    name: "calc_vba_syntax"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_doc" }
+    ]
+}

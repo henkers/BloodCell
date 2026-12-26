@@ -1,0 +1,33 @@
+namespace calc_vba_com
+
+test "IDispatch navigates Application -> ActiveSheet -> Range -> Value" {
+    let sess = calc_host.HostSession.new()
+    let id = calc_host.book_new(mut sess)
+    let book = sess.books.get_cloned(id) ?? { assert false; return }
+    let _ = calc_host.enter_cell(mut book, "A1", "99")
+
+    let disp = ComDispatcher.new()
+    let id_ws = disp.get_id_of_name("ActiveSheet")
+    let id_rg = disp.get_id_of_name("Range")
+    let id_val = disp.get_id_of_name("Value")
+
+    let ws = disp.invoke(mut book, 0u64, id_ws, calc_host.OM_GET, []).ok() ?? { assert false; return }
+    let ws_h = match ws { .Object { handle } => handle, _ => { assert false; return } }
+    let rg = disp.invoke(mut book, ws_h, id_rg, calc_host.OM_GET, [.Text { s: "A1" }]).ok() ?? { assert false; return }
+    let rg_h = match rg { .Object { handle } => handle, _ => { assert false; return } }
+    let val = disp.invoke(mut book, rg_h, id_val, calc_host.OM_GET, []).ok() ?? { assert false; return }
+    assert val.to_i64() == 99i64
+}
+
+test "DAP/LSP framing and Review C-06 debug auth guards" {
+    assert check_debug_dir_mode(0o700u32) is .Ok(true)
+    assert check_debug_dir_mode(0o755u32) is .Err(.InsecureDirectoryPermissions)
+    assert verify_bearer_token("short", "short") is .Err(.TokenTooShort)
+    assert verify_bearer_token("0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef") is .Ok(true)
+    assert verify_bearer_token("0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdee") is .Err(.TokenMismatch)
+
+    let ds = DebugSession.new()
+    assert handle_dap_request(mut ds, "initialize", 0u32).contains("\"success\":true")
+    assert handle_dap_request(mut ds, "setBreakpoints", 12u32).contains("\"line\":12")
+    assert handle_lsp_request("textDocument/completion").contains("Function")
+}

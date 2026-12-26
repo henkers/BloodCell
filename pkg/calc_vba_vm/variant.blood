@@ -1,0 +1,168 @@
+namespace calc_vba_vm
+
+// Full VBA `Variant` model covering Empty, Null, Integer, Long, LongLong, Double,
+// Currency (scaled x10000), Date, String, Boolean, Error, Array, Object, UDT, and Nothing.
+
+@derive(Eq, Show)
+pub enum Variant {
+    Empty
+    Null
+    Nothing
+    Bool { b: bool }
+    Int { i: i16 }
+    Long { i: i32 }
+    LongLong { i: i64 }
+    Double { f: f64 }
+    Currency { raw: i64 }
+    Date { serial: f64 }
+    Text { s: str }
+    Error { code: i32 }
+    Array { items: Vec<Variant>, lower: i64 }
+    Object { handle: u64 }
+    Udt { fields: Map<str, Variant> }
+}
+
+pub fn Variant.to_bool(v: Variant) -> bool {
+    match v {
+        .Bool { b } => b
+        .Int { i } => i != 0i16
+        .Long { i } => i != 0i32
+        .LongLong { i } => i != 0i64
+        .Double { f } | .Date { serial: f } => f != 0.0
+        .Currency { raw } => raw != 0i64
+        .Text { s } => calc_value.ascii_eq_ci(s.trim(), "TRUE") || (Variant.from_str_num(s) != 0.0)
+        _ => false
+    }
+}
+
+fn Variant.from_str_num(s: str) -> f64 {
+    std.num.parse_f64(s.trim()) catch { _ => 0.0 }
+}
+
+pub fn Variant.to_f64(v: Variant) -> f64 {
+    match v {
+        .Empty | .Null | .Nothing => 0.0
+        .Bool { b } => if b { -1.0 } else { 0.0 } // VBA True == -1
+        .Int { i } => i.to_f64()
+        .Long { i } => i.to_f64()
+        .LongLong { i } => i.to_f64()
+        .Double { f } | .Date { serial: f } => f
+        .Currency { raw } => raw.to_f64() / 10000.0
+        .Text { s } => Variant.from_str_num(s)
+        _ => 0.0
+    }
+}
+
+pub fn Variant.to_i64(v: Variant) -> i64 {
+    match v {
+        .Empty | .Null | .Nothing => 0i64
+        .Bool { b } => if b { -1i64 } else { 0i64 }
+        .Int { i } => i.to_i64()
+        .Long { i } => i.to_i64()
+        .LongLong { i } => i
+        .Double { f } | .Date { serial: f } => f.round().to_i64()
+        .Currency { raw } => raw / 10000i64
+        .Text { s } => (Variant.from_str_num(s)).round().to_i64()
+        _ => 0i64
+    }
+}
+
+pub fn Variant.to_str(v: Variant) -> str {
+    match v {
+        .Empty => ""
+        .Null => "Null"
+        .Nothing => "Nothing"
+        .Bool { b } => if b { "True" } else { "False" }
+        .Int { i } => "${i}"
+        .Long { i } => "${i}"
+        .LongLong { i } => "${i}"
+        .Double { f } | .Date { serial: f } => "${f}"
+        .Currency { raw } => "${raw.to_f64() / 10000.0}"
+        .Text { s } => s.clone()
+        .Error { code } => "Error ${code}"
+        .Array { .. } => "Array"
+        .Object { handle } => "Object#${handle}"
+        .Udt { .. } => "UDT"
+    }
+}
+
+pub fn Variant.type_name(v: Variant) -> str {
+    match v {
+        .Empty => "Empty"
+        .Null => "Null"
+        .Nothing => "Nothing"
+        .Bool { .. } => "Boolean"
+        .Int { .. } => "Integer"
+        .Long { .. } => "Long"
+        .LongLong { .. } => "LongLong"
+        .Double { .. } => "Double"
+        .Currency { .. } => "Currency"
+        .Date { .. } => "Date"
+        .Text { .. } => "String"
+        .Error { .. } => "Error"
+        .Array { .. } => "Variant()"
+        .Object { .. } => "Object"
+        .Udt { .. } => "UserType"
+    }
+}
+
+pub fn Variant.var_type(v: Variant) -> i32 {
+    match v {
+        .Empty => 0i32
+        .Null => 1i32
+        .Int { .. } => 2i32
+        .Long { .. } | .LongLong { .. } => 3i32
+        .Double { .. } => 5i32
+        .Currency { .. } => 6i32
+        .Date { .. } => 7i32
+        .Text { .. } => 8i32
+        .Object { .. } | .Nothing => 9i32
+        .Error { .. } => 10i32
+        .Bool { .. } => 11i32
+        .Array { .. } => 8204i32
+        .Udt { .. } => 36i32
+    }
+}
+
+pub fn Variant.from_ir_const(c: calc_vba_ir.VbaConst) -> Variant {
+    match c {
+        .Empty => .Empty
+        .Null => .Null
+        .Nothing => .Nothing
+        .Bool { b } => .Bool { b }
+        .Int { i } => .LongLong { i }
+        .Float { f } => .Double { f }
+        .Text { s } => .Text { s: s.clone() }
+    }
+}
+
+pub fn Variant.to_cell_value(v: Variant) -> calc_value.CellValue {
+    match v {
+        .Empty | .Null | .Nothing => .Empty
+        .Bool { b } => calc_value.val_bool(b)
+        .Int { i } => calc_value.val_num(i.to_f64())
+        .Long { i } => calc_value.val_num(i.to_f64())
+        .LongLong { i } => calc_value.val_num(i.to_f64())
+        .Double { f } | .Date { serial: f } => calc_value.val_num(f)
+        .Currency { raw } => calc_value.val_num(raw.to_f64() / 10000.0)
+        .Text { s } => calc_value.val_text(s)
+        .Error { code } => .Error { e: calc_value.ExcelError.from_code(code) ?? .Value }
+        _ => calc_value.val_text(v.to_str())
+    }
+}
+
+pub fn Variant.from_cell_value(cv: calc_value.CellValue) -> Variant {
+    match cv {
+        .Empty | .Missing => .Empty
+        .Bool { b } => .Bool { b }
+        .Number { v } => .Double { f: v }
+        .Text { s } => .Text { s: s.clone() }
+        .Error { e } => .Error { code: e.code() }
+        .Array { arr } => {
+            let items: Vec<Variant> = []
+            for c in arr.cells { items.push(Variant.from_cell_value(c.clone())) }
+            .Array { items, lower: 1i64 }
+        }
+        _ => .Empty
+    }
+}

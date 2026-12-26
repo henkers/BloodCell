@@ -1,0 +1,17 @@
+/// `calc_forms`: Pure-Blood UserForms / MSForms engine (`caps: []`, `test_caps: [.Fs]`):
+/// - Cycle- and depth-safe `FormScene` tree (`MAX_FORM_DEPTH = 64`)
+/// - Bounded widget/image cache and 32-bit PNG IHDR dimension validation
+/// - Bounded MS-OFORMS binary stream parser/rewriter over `calc_doc`'s shared MS-CFB archive
+/// - Safe VBA event-handler codegen + MSForms adapter wired to `calc_vba_vm` cooperative parking.
+Package {
+    name: "calc_forms"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_security" }
+        Dep { name: "calc_doc" }
+        Dep { name: "calc_vba_vm" }
+    ]
+}

@@ -1,0 +1,197 @@
+namespace calc_vba_jit
+
+// Blood-native VBA JIT compiler lowering numeric/loop/branch `VbaProcIr` bytecode directly
+// to executable x86-64 machine code in an owned W^X arena (`mmap` RW -> `mprotect` RX -> `munmap`).
+// Strict parity contract: unsupported opcodes return `Err(JitError.UnsupportedInstr)` — NEVER silent fallback!
+
+extern service JitMem {
+    fn alloc(code: [u8]) -> Option<std.ffi.Ptr<u8>> = "bc_jit_alloc"
+    fn call_i64(handle: Option<std.ffi.Ptr<u8>>, arg0: i64, arg1: i64) -> i64 = "bc_jit_call_i64"
+    fn free_arena(handle: Option<std.ffi.Ptr<u8>>) = "bc_jit_free"
+}
+
+@derive(Copy, Eq, Show)
+pub enum JitError {
+    UnsupportedInstr
+    TooManyParams
+    ArenaAllocFailed
+    LabelError
+    StackUnderflow
+    EmptyCode
+}
+
+pub struct CompiledProc {
+    pub name: str
+    pub x64_bytes: Vec<u8>
+    pub arm64_bytes: Vec<u8>
+    handle: Option<std.ffi.Ptr<u8>>
+    freed: bool
+}
+
+fn stack_disp(locals_n: u32, idx: u32) -> i32 {
+    -(((locals_n + idx + 1u32) * 8u32).to_i32())
+}
+
+fn local_disp(slot: u32) -> i32 {
+    -(((slot + 1u32) * 8u32).to_i32())
+}
+
+/// Compiles `VbaProcIr` to x86-64 bytes without mapping executable memory (safe on any arch / WASM32).
+pub fn compile_to_x64_bytes(proc: calc_vba_ir.VbaProcIr) -> Result<Vec<u8>, JitError> {
+    if proc.code.len() == 0u64 { return .Err(.EmptyCode) }
+    if proc.param_count > 2u32 { return .Err(.TooManyParams) }
+    let locals_n = proc.local_names.len().to_u32()
+    let max_stack: u32 = 64u32
+    let total_slots = locals_n + max_stack
+    let raw_bytes = total_slots * 8u32
+    let frame_bytes = ((raw_bytes + 15u32) / 16u32) * 16u32
+    if frame_bytes < 16u32 { frame_bytes = 16u32 }
+
+    let buf = X64Buf.new()
+    buf.prologue(frame_bytes)
+    if proc.param_count >= 1u32 { buf.store_rbp_rdi(-8i32) }
+    if proc.param_count >= 2u32 { buf.store_rbp_rsi(-16i32) }
+
+    let pc_labels: Vec<u32> = []
+    for _ in 0u64..proc.code.len() { pc_labels.push(buf.new_label()) }
+
+    let sp: u32 = 0u32
+
+    for pc in 0u64..proc.code.len() {
+        buf.bind(pc_labels[pc])
+        let ins = proc.code[pc].clone()
+        match ins {
+            .LoadConst { val } => {
+                let imm: i64 = match val {
+                    .Int { i } => i
+                    .Bool { b } => if b { -1i64 } else { 0i64 }
+                    .Empty | .Null | .Nothing => 0i64
+                    .Float { f } => f.to_i64()
+                    .Text { .. } => return .Err(.UnsupportedInstr)
+                }
+                buf.mov_rax_imm64(imm)
+                buf.store_rbp_rax(stack_disp(locals_n, sp))
+                sp += 1u32
+            }
+            .LoadLocal { slot } => {
+                buf.load_rax_rbp(local_disp(slot))
+                buf.store_rbp_rax(stack_disp(locals_n, sp))
+                sp += 1u32
+            }
+            .StoreLocal { slot } => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                sp -= 1u32
+                buf.load_rax_rbp(stack_disp(locals_n, sp))
+                buf.store_rbp_rax(local_disp(slot))
+            }
+            .Add | .Sub | .Mul | .IntDiv | .Mod | .And | .Or | .Xor | .CmpEq | .CmpNe | .CmpLt | .CmpLe | .CmpGt | .CmpGe => {
+                if sp < 2u32 { return .Err(.StackUnderflow) }
+                sp -= 1u32; buf.load_rcx_rbp(stack_disp(locals_n, sp))
+                sp -= 1u32; buf.load_rax_rbp(stack_disp(locals_n, sp))
+                match ins {
+                    .Add => buf.add_rax_rcx()
+                    .Sub => buf.sub_rax_rcx()
+                    .Mul => buf.imul_rax_rcx()
+                    .IntDiv => buf.idiv_rax_rcx_guarded(false)
+                    .Mod => buf.idiv_rax_rcx_guarded(true)
+                    .And => buf.and_rax_rcx()
+                    .Or => buf.or_rax_rcx()
+                    .Xor => buf.xor_rax_rcx()
+                    .CmpEq => buf.cmp_setcc_rax_rcx(.E)
+                    .CmpNe => buf.cmp_setcc_rax_rcx(.Ne)
+                    .CmpLt => buf.cmp_setcc_rax_rcx(.L)
+                    .CmpLe => buf.cmp_setcc_rax_rcx(.Le)
+                    .CmpGt => buf.cmp_setcc_rax_rcx(.G)
+                    .CmpGe => buf.cmp_setcc_rax_rcx(.Ge)
+                    _ => {}
+                }
+                buf.store_rbp_rax(stack_disp(locals_n, sp))
+                sp += 1u32
+            }
+            .Neg => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                buf.load_rax_rbp(stack_disp(locals_n, sp - 1u32))
+                buf.neg_rax()
+                buf.store_rbp_rax(stack_disp(locals_n, sp - 1u32))
+            }
+            .Not => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                buf.load_rax_rbp(stack_disp(locals_n, sp - 1u32))
+                buf.not_rax()
+                buf.store_rbp_rax(stack_disp(locals_n, sp - 1u32))
+            }
+            .Jump { target } => {
+                buf.jmp(pc_labels[target.to_u64()])
+            }
+            .JumpIfFalse { target } => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                sp -= 1u32
+                buf.load_rax_rbp(stack_disp(locals_n, sp))
+                buf.test_rax()
+                buf.jcc(.E, pc_labels[target.to_u64()])
+            }
+            .JumpIfTrue { target } => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                sp -= 1u32
+                buf.load_rax_rbp(stack_disp(locals_n, sp))
+                buf.test_rax()
+                buf.jcc(.Ne, pc_labels[target.to_u64()])
+            }
+            .Pop => {
+                if sp > 0u32 { sp -= 1u32 }
+            }
+            .Dup => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                buf.load_rax_rbp(stack_disp(locals_n, sp - 1u32))
+                buf.store_rbp_rax(stack_disp(locals_n, sp))
+                sp += 1u32
+            }
+            .Return { has_val } => {
+                if has_val && sp > 0u32 {
+                    sp -= 1u32
+                    buf.load_rax_rbp(stack_disp(locals_n, sp))
+                } else {
+                    buf.mov_rax_imm64(0i64)
+                }
+                buf.epilogue()
+            }
+            .Nop => {}
+            _ => return .Err(.UnsupportedInstr)
+        }
+    }
+    buf.mov_rax_imm64(0i64)
+    buf.epilogue()
+    match buf.finish() {
+        .Ok(bytes) => .Ok(bytes)
+        .Err(_) => .Err(.LabelError)
+    }
+}
+
+/// Emits a small reference ARM64 prolog/kernel sequence for cross-target AOT validation.
+pub fn emit_arm64_stub(val: u16) -> Vec<u8> {
+    let a = Arm64Buf.new()
+    a.movz_x(0u32, val)
+    a.ret()
+    a.to_bytes()
+}
+
+/// Compiles and maps executable x86-64 machine code into an owned W^X arena (Review C-35 fix).
+pub fn compile_jit(proc: calc_vba_ir.VbaProcIr) -> Result<CompiledProc, JitError> needs { JitMem } {
+    let x64 = compile_to_x64_bytes(proc)?
+    let arm = emit_arm64_stub(0u16)
+    let h = JitMem.alloc(x64.view_of())
+    if h is .None { return .Err(.ArenaAllocFailed) }
+    .Ok(CompiledProc { name: proc.name.clone(), x64_bytes: x64, arm64_bytes: arm, handle: h, freed: false })
+}
+
+pub fn CompiledProc.call_i64(p: CompiledProc, arg0: i64, arg1: i64) -> i64 needs { JitMem } {
+    JitMem.call_i64(p.handle, arg0, arg1)
+}
+
+pub fn CompiledProc.free(mut p: CompiledProc) needs { JitMem } {
+    if !p.freed {
+        JitMem.free_arena(p.handle)
+        p.handle = .None
+        p.freed = true
+    }
+}

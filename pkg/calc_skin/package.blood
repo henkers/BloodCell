@@ -1,0 +1,16 @@
+/// `calc_skin`: Pure-Blood Skin-IR contract (`caps: []`, zero unsafe, WASM32-clean):
+/// - View registry covering Classic, Explorer, Inspector, Notebook, Map, Board, and Custom
+/// - Formula Microscope IR over `calc_fml.EvalStep` + `calc_syntax.HighlightSpan`
+/// - Cross-platform keymap & menu contract incorporating merged Mac PR #2 (`Cmd`<->`Ctrl`,
+///   Option types characters without key tips, File menu, Finder `openURLs`).
+Package {
+    name: "calc_skin"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_fml" }
+        Dep { name: "calc_host" }
+    ]
+}

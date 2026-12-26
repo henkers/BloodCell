@@ -1,0 +1,568 @@
+namespace calc_vba_syntax
+
+// Depth-bounded recursive-descent VBA parser (`MAX_VBA_PARSE_DEPTH = 128`).
+
+struct Parser {
+    toks: Vec<Token>
+    pos: u64
+    depth: u32
+    mod_ast: VbaModuleAst
+}
+
+fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { Token { kind: .Eof, text: "", line: 0u32 } }
+}
+
+fn Parser.peek_at(p: Parser, off: u64) -> Token {
+    let idx = p.pos + off
+    if idx < p.toks.len() { p.toks[idx].clone() } else { Token { kind: .Eof, text: "", line: 0u32 } }
+}
+
+fn Parser.next(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos < p.toks.len() { p.pos += 1u64 }
+    t
+}
+
+fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    let t = p.peek()
+    t.kind is .Ident && calc_value.ascii_eq_ci(t.text, kw)
+}
+
+fn Parser.is_sym(p: Parser, sym: str) -> bool {
+    let t = p.peek()
+    t.kind is .Sym && t.text == sym
+}
+
+fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.is_kw(kw) { let _ = p.next(); true } else { false }
+}
+
+fn Parser.eat_sym(mut p: Parser, sym: str) -> bool {
+    if p.is_sym(sym) { let _ = p.next(); true } else { false }
+}
+
+fn Parser.skip_seps(mut p: Parser) {
+    while p.peek().kind is .Newline || p.is_sym(":") {
+        let _ = p.next()
+    }
+}
+
+fn Parser.skip_to_eol(mut p: Parser) {
+    while !(p.peek().kind is .Newline | .Eof) {
+        let _ = p.next()
+    }
+}
+
+fn Parser.push_expr(mut p: Parser, move kind: VbaExprKind) -> u32 {
+    let id = p.mod_ast.exprs.len().to_u32()
+    p.mod_ast.exprs.push(VbaExpr { kind })
+    id
+}
+
+fn Parser.push_stmt(mut p: Parser, move kind: VbaStmtKind, line: u32) -> u32 {
+    let id = p.mod_ast.stmts.len().to_u32()
+    p.mod_ast.stmts.push(VbaStmt { kind, line })
+    id
+}
+
+fn parse_type_name(mut p: Parser) -> str {
+    if p.eat_kw("As") {
+        let _ = p.eat_kw("New")
+        let nm = p.next().text
+        while p.eat_sym(".") {
+            nm.push(".")
+            nm.push(p.next().text)
+        }
+        return nm
+    }
+    "Variant"
+}
+
+fn parse_primary(mut p: Parser) -> Result<u32, VbaSyntaxError> {
+    if p.depth > MAX_VBA_PARSE_DEPTH { return .Err(.DepthLimitExceeded) }
+    p.depth += 1u32
+    let t = p.next()
+    let id: u32 = match t.kind {
+        .Int => {
+            let iv = std.num.parse_i64(t.text) catch { _ => 0i64 }
+            p.push_expr(.Num { val: iv.to_f64(), is_int: true, int_val: iv })
+        }
+        .Float => {
+            let fv = std.num.parse_f64(t.text) catch { _ => 0.0 }
+            p.push_expr(.Num { val: fv, is_int: false, int_val: fv.to_i64() })
+        }
+        .Str => p.push_expr(.Text { s: t.text })
+        .Sym => {
+            if t.text == "(" {
+                let inner = parse_expr(mut p, 0i32)?
+                let _ = p.eat_sym(")")
+                inner
+            } else if t.text == "." {
+                let mem = p.next().text
+                p.push_expr(.WithMember { member: mem })
+            } else if t.text == "-" || t.text == "+" {
+                let rhs = parse_primary(mut p)?
+                p.push_expr(.Unary { op: t.text, rhs })
+            } else {
+                p.push_expr(.Empty)
+            }
+        }
+        .Ident => {
+            if calc_value.ascii_eq_ci(t.text, "True") { p.push_expr(.Bool { b: true }) }
+            else if calc_value.ascii_eq_ci(t.text, "False") { p.push_expr(.Bool { b: false }) }
+            else if calc_value.ascii_eq_ci(t.text, "Empty") { p.push_expr(.Empty) }
+            else if calc_value.ascii_eq_ci(t.text, "Null") { p.push_expr(.NullLit) }
+            else if calc_value.ascii_eq_ci(t.text, "Nothing") { p.push_expr(.NothingLit) }
+            else if calc_value.ascii_eq_ci(t.text, "Me") { p.push_expr(.MeLit) }
+            else if calc_value.ascii_eq_ci(t.text, "Not") {
+                let rhs = parse_expr(mut p, 3i32)?
+                p.push_expr(.Unary { op: "NOT", rhs })
+            } else if calc_value.ascii_eq_ci(t.text, "New") {
+                let tn = p.next().text
+                while p.eat_sym(".") { tn.push("."); tn.push(p.next().text) }
+                p.push_expr(.NewObj { type_name: tn })
+            } else {
+                p.push_expr(.Ident { name: t.text })
+            }
+        }
+        _ => p.push_expr(.Empty)
+    }
+    // Postfix chains: `.member`, `!member`, `(args...)`
+    loop {
+        if p.eat_sym(".") || p.eat_sym("!") {
+            let mem = p.next().text
+            id = p.push_expr(.Member { target: id, member: mem })
+        } else if p.eat_sym("(") {
+            let args: Vec<u32> = []
+            if !p.is_sym(")") {
+                loop {
+                    if p.is_sym(",") {
+                        args.push(p.push_expr(.Empty))
+                    } else if p.is_sym(")") {
+                        break
+                    } else {
+                        // Named arg `foo:=expr` -> skip name & `:=`
+                        if p.peek().kind is .Ident && p.peek_at(1u64).kind is .Sym && p.peek_at(1u64).text == ":=" {
+                            let _ = p.next()
+                            let _ = p.next()
+                        }
+                        args.push(parse_expr(mut p, 0i32)?)
+                    }
+                    if !p.eat_sym(",") { break }
+                }
+            }
+            let _ = p.eat_sym(")")
+            id = p.push_expr(.Call { callee: id, args })
+        } else {
+            break
+        }
+    }
+    p.depth -= 1u32
+    .Ok(id)
+}
+
+fn bin_prec(tok: Token) -> (i32, str) {
+    match tok.kind {
+        .Sym => match tok.text {
+            "^" => (10i32, "^")
+            "*" => (8i32, "*")
+            "/" => (8i32, "/")
+            "\\" => (7i32, "\\")
+            "+" => (5i32, "+")
+            "-" => (5i32, "-")
+            "&" => (4i32, "&")
+            "=" => (3i32, "=")
+            "<>" => (3i32, "<>")
+            "<" => (3i32, "<")
+            ">" => (3i32, ">")
+            "<=" => (3i32, "<=")
+            ">=" => (3i32, ">=")
+            _ => (-1i32, "")
+        }
+        .Ident => {
+            let u = calc_value.ascii_upper(tok.text)
+            match u {
+                "MOD" => (6i32, "MOD")
+                "IS" | "LIKE" => (3i32, u)
+                "AND" => (2i32, "AND")
+                "OR" => (1i32, "OR")
+                "XOR" | "EQV" | "IMP" => (1i32, u)
+                _ => (-1i32, "")
+            }
+        }
+        _ => (-1i32, "")
+    }
+}
+
+fn parse_expr(mut p: Parser, min_prec: i32) -> Result<u32, VbaSyntaxError> {
+    if p.depth > MAX_VBA_PARSE_DEPTH { return .Err(.DepthLimitExceeded) }
+    p.depth += 1u32
+    let lhs = parse_primary(mut p)?
+    loop {
+        let (prec, op) = bin_prec(p.peek())
+        if prec < min_prec || prec < 0i32 { break }
+        let _ = p.next()
+        let next_min = if op == "^" { prec } else { prec + 1i32 }
+        let rhs = parse_expr(mut p, next_min)?
+        lhs = p.push_expr(.Binary { op, lhs, rhs })
+    }
+    p.depth -= 1u32
+    .Ok(lhs)
+}
+
+fn is_block_end(p: Parser, kw1: str, kw2: str) -> bool {
+    if p.peek().kind is .Eof { return true }
+    if p.is_kw(kw1) {
+        if kw2.is_empty() { return true }
+        let t2 = p.peek_at(1u64)
+        return t2.kind is .Ident && calc_value.ascii_eq_ci(t2.text, kw2)
+    }
+    false
+}
+
+fn parse_dim_vars(mut p: Parser, is_const: bool) -> Result<Vec<VbaVarDecl>, VbaSyntaxError> {
+    let vars: Vec<VbaVarDecl> = []
+    loop {
+        if !(p.peek().kind is .Ident) { break }
+        let nm = p.next().text
+        let is_array = false
+        if p.eat_sym("(") {
+            is_array = true
+            let depth: u32 = 1u32
+            while depth > 0u32 && !(p.peek().kind is .Eof) {
+                let tt = p.next()
+                if tt.kind is .Sym && tt.text == "(" { depth += 1u32 }
+                else if tt.kind is .Sym && tt.text == ")" { depth -= 1u32 }
+            }
+        }
+        let tn = parse_type_name(mut p)
+        let init_expr: Option<u32> = if p.eat_sym("=") {
+            .Some(parse_expr(mut p, 0i32)?)
+        } else {
+            .None
+        }
+        vars.push(VbaVarDecl { name: nm, type_name: tn, is_const, is_array, init_expr })
+        if !p.eat_sym(",") { break }
+    }
+    .Ok(vars)
+}
+
+fn parse_stmt_list(mut p: Parser, stop_end_sub: bool) -> Result<Vec<u32>, VbaSyntaxError> {
+    let out: Vec<u32> = []
+    loop {
+        p.skip_seps()
+        if p.peek().kind is .Eof { break }
+        if stop_end_sub && (is_block_end(p, "End", "Sub") || is_block_end(p, "End", "Function") || is_block_end(p, "End", "Property")) {
+            break
+        }
+        if p.is_kw("Else") || p.is_kw("ElseIf") || is_block_end(p, "End", "If")
+            || p.is_kw("Case") || is_block_end(p, "End", "Select")
+            || p.is_kw("Next") || p.is_kw("Loop") || p.is_kw("Wend")
+            || is_block_end(p, "End", "With") {
+            break
+        }
+        let st = parse_stmt(mut p)?
+        out.push(st)
+    }
+    .Ok(out)
+}
+
+fn parse_stmt(mut p: Parser) -> Result<u32, VbaSyntaxError> {
+    if p.depth > MAX_VBA_PARSE_DEPTH { return .Err(.DepthLimitExceeded) }
+    p.depth += 1u32
+    let ln = p.peek().line
+    let sid: u32 = 0u32
+
+    // Label: `ident:`
+    if p.peek().kind is .Ident && p.peek_at(1u64).kind is .Sym && p.peek_at(1u64).text == ":" {
+        let lbl = p.next().text
+        let _ = p.next()
+        p.depth -= 1u32
+        return .Ok(p.push_stmt(.Label { name: lbl }, ln))
+    }
+
+    if p.eat_kw("Dim") || p.eat_kw("Static") || p.eat_kw("Local") {
+        let vars = parse_dim_vars(mut p, false)?
+        sid = p.push_stmt(.Dim { vars }, ln)
+    } else if p.eat_kw("Const") {
+        let vars = parse_dim_vars(mut p, true)?
+        sid = p.push_stmt(.Dim { vars }, ln)
+    } else if p.eat_kw("ReDim") {
+        let preserve = p.eat_kw("Preserve")
+        let nm = p.next().text
+        let dims: Vec<u32> = []
+        if p.eat_sym("(") {
+            while !p.is_sym(")") && !(p.peek().kind is .Eof) {
+                let d1 = parse_expr(mut p, 0i32)?
+                if p.eat_kw("To") {
+                    let _ = parse_expr(mut p, 0i32)?
+                }
+                dims.push(d1)
+                if !p.eat_sym(",") { break }
+            }
+            let _ = p.eat_sym(")")
+        }
+        let _ = parse_type_name(mut p)
+        sid = p.push_stmt(.ReDim { name: nm, dims, preserve }, ln)
+    } else if p.eat_kw("If") {
+        let cond = parse_expr(mut p, 0i32)?
+        let _ = p.eat_kw("Then")
+        let then_body: Vec<u32> = []
+        let else_ifs: Vec<(u32, Vec<u32>)> = []
+        let else_body: Vec<u32> = []
+        if !(p.peek().kind is .Newline | .Eof) {
+            // Single-line If
+            then_body.push(parse_stmt(mut p)?)
+            if p.eat_kw("Else") {
+                else_body.push(parse_stmt(mut p)?)
+            }
+        } else {
+            then_body = parse_stmt_list(mut p, false)?
+            while p.eat_kw("ElseIf") {
+                let ec = parse_expr(mut p, 0i32)?
+                let _ = p.eat_kw("Then")
+                let eb = parse_stmt_list(mut p, false)?
+                else_ifs.push((ec, eb))
+            }
+            if p.eat_kw("Else") {
+                else_body = parse_stmt_list(mut p, false)?
+            }
+            if is_block_end(p, "End", "If") { let _ = p.next(); let _ = p.next() }
+        }
+        sid = p.push_stmt(.If { cond, then_body, else_ifs, else_body }, ln)
+    } else if p.eat_kw("Select") {
+        let _ = p.eat_kw("Case")
+        let expr = parse_expr(mut p, 0i32)?
+        p.skip_seps()
+        let branches: Vec<VbaCaseBranch> = []
+        while p.eat_kw("Case") {
+            let is_else = p.eat_kw("Else")
+            let exprs: Vec<u32> = []
+            if !is_else {
+                loop {
+                    exprs.push(parse_expr(mut p, 0i32)?)
+                    if p.eat_kw("To") {
+                        exprs.push(parse_expr(mut p, 0i32)?)
+                    }
+                    if !p.eat_sym(",") { break }
+                }
+            }
+            let body = parse_stmt_list(mut p, false)?
+            branches.push(VbaCaseBranch { exprs, is_else, body })
+        }
+        if is_block_end(p, "End", "Select") { let _ = p.next(); let _ = p.next() }
+        sid = p.push_stmt(.Select { expr, branches }, ln)
+    } else if p.eat_kw("For") {
+        if p.eat_kw("Each") {
+            let vn = p.next().text
+            let _ = p.eat_kw("In")
+            let iter = parse_expr(mut p, 0i32)?
+            let body = parse_stmt_list(mut p, false)?
+            if p.eat_kw("Next") {
+                if p.peek().kind is .Ident { let _ = p.next() }
+            }
+            sid = p.push_stmt(.ForEach { var_name: vn, iter, body }, ln)
+        } else {
+            let vn = p.next().text
+            let _ = p.eat_sym("=")
+            let start = parse_expr(mut p, 0i32)?
+            let _ = p.eat_kw("To")
+            let end = parse_expr(mut p, 0i32)?
+            let step: Option<u32> = if p.eat_kw("Step") { .Some(parse_expr(mut p, 0i32)?) } else { .None }
+            let body = parse_stmt_list(mut p, false)?
+            if p.eat_kw("Next") {
+                if p.peek().kind is .Ident { let _ = p.next() }
+            }
+            sid = p.push_stmt(.For { var_name: vn, start, end, step, body }, ln)
+        }
+    } else if p.eat_kw("Do") {
+        let is_until = false
+        let pre: Option<u32> = .None
+        if p.eat_kw("While") { pre = .Some(parse_expr(mut p, 0i32)?) }
+        else if p.eat_kw("Until") { is_until = true; pre = .Some(parse_expr(mut p, 0i32)?) }
+        let body = parse_stmt_list(mut p, false)?
+        let post: Option<u32> = .None
+        if p.eat_kw("Loop") {
+            if p.eat_kw("While") { post = .Some(parse_expr(mut p, 0i32)?) }
+            else if p.eat_kw("Until") { is_until = true; post = .Some(parse_expr(mut p, 0i32)?) }
+        }
+        sid = p.push_stmt(.DoLoop { is_until, pre_cond: pre, post_cond: post, body }, ln)
+    } else if p.eat_kw("While") {
+        let cond = parse_expr(mut p, 0i32)?
+        let body = parse_stmt_list(mut p, false)?
+        let _ = p.eat_kw("Wend")
+        sid = p.push_stmt(.DoLoop { is_until: false, pre_cond: .Some(cond), post_cond: .None, body }, ln)
+    } else if p.eat_kw("With") {
+        let tgt = parse_expr(mut p, 0i32)?
+        let body = parse_stmt_list(mut p, false)?
+        if is_block_end(p, "End", "With") { let _ = p.next(); let _ = p.next() }
+        sid = p.push_stmt(.With { target: tgt, body }, ln)
+    } else if p.eat_kw("On") {
+        let _ = p.eat_kw("Error")
+        if p.eat_kw("Resume") {
+            let _ = p.eat_kw("Next")
+            sid = p.push_stmt(.OnErrorResumeNext, ln)
+        } else if p.eat_kw("GoTo") {
+            let tok = p.next()
+            if tok.text == "0" { sid = p.push_stmt(.OnErrorGoToZero, ln) }
+            else { sid = p.push_stmt(.OnErrorGoTo { label: tok.text }, ln) }
+        } else {
+            p.skip_to_eol()
+            sid = p.push_stmt(.Nop, ln)
+        }
+    } else if p.eat_kw("Resume") {
+        let mode = if !(p.peek().kind is .Newline | .Eof) { p.next().text } else { "" }
+        sid = p.push_stmt(.Resume { mode }, ln)
+    } else if p.eat_kw("GoTo") {
+        sid = p.push_stmt(.GoTo { label: p.next().text }, ln)
+    } else if p.eat_kw("Exit") {
+        sid = p.push_stmt(.Exit { kind: calc_value.ascii_upper(p.next().text) }, ln)
+    } else if p.eat_kw("Call") {
+        let ex = parse_expr(mut p, 0i32)?
+        sid = p.push_stmt(.ExprCall { expr: ex }, ln)
+    } else if p.eat_kw("Debug") && p.eat_sym(".") && p.eat_kw("Print") {
+        let args: Vec<u32> = []
+        while !(p.peek().kind is .Newline | .Eof) && !p.is_sym(":") {
+            args.push(parse_expr(mut p, 0i32)?)
+            if !(p.eat_sym(";") || p.eat_sym(",")) { break }
+        }
+        sid = p.push_stmt(.DebugPrint { args }, ln)
+    } else if p.eat_kw("Set") || p.eat_kw("Let") {
+        let is_set = calc_value.ascii_eq_ci(p.toks[p.pos - 1u64].text, "Set")
+        let tgt = parse_primary(mut p)?
+        if p.eat_sym("=") {
+            let rhs = parse_expr(mut p, 0i32)?
+            sid = p.push_stmt(.Assign { target: tgt, value: rhs, is_set }, ln)
+        } else {
+            sid = p.push_stmt(.ExprCall { expr: tgt }, ln)
+        }
+    } else if p.is_kw("Erase") {
+        p.skip_to_eol()
+        sid = p.push_stmt(.Nop, ln)
+    } else {
+        let lhs = parse_primary(mut p)?
+        if p.eat_sym("=") {
+            let rhs = parse_expr(mut p, 0i32)?
+            sid = p.push_stmt(.Assign { target: lhs, value: rhs, is_set: false }, ln)
+        } else if !(p.peek().kind is .Newline | .Eof) && !p.is_sym(":") && !p.is_kw("Else") {
+            // VBA bare sub call without parentheses: `MsgBox "hi", vbOKOnly`
+            let args: Vec<u32> = []
+            loop {
+                if p.peek().kind is .Newline | .Eof || p.is_sym(":") || p.is_kw("Else") { break }
+                if p.peek().kind is .Ident && p.peek_at(1u64).kind is .Sym && p.peek_at(1u64).text == ":=" {
+                    let _ = p.next(); let _ = p.next()
+                }
+                args.push(parse_expr(mut p, 0i32)?)
+                if !p.eat_sym(",") { break }
+            }
+            let call_e = p.push_expr(.Call { callee: lhs, args })
+            sid = p.push_stmt(.ExprCall { expr: call_e }, ln)
+        } else {
+            sid = p.push_stmt(.ExprCall { expr: lhs }, ln)
+        }
+    }
+    p.depth -= 1u32
+    .Ok(sid)
+}
+
+fn parse_proc(mut p: Parser, is_public: bool) -> Result<VbaProc, VbaSyntaxError> {
+    let kw = calc_value.ascii_upper(p.next().text)
+    let kind: ProcKind = match kw {
+        "SUB" => .Sub
+        "FUNCTION" => .Function
+        "PROPERTY" => {
+            let subk = calc_value.ascii_upper(p.next().text)
+            match subk {
+                "GET" => .PropGet
+                "LET" => .PropLet
+                _ => .PropSet
+            }
+        }
+        _ => .Sub
+    }
+    let name = p.next().text
+    let params: Vec<VbaParam> = []
+    if p.eat_sym("(") {
+        if !p.is_sym(")") {
+            loop {
+                let is_opt = p.eat_kw("Optional")
+                let by_ref = true
+                if p.eat_kw("ByVal") { by_ref = false }
+                else if p.eat_kw("ByRef") { by_ref = true }
+                let _ = p.eat_kw("ParamArray")
+                let pname = p.next().text
+                if p.eat_sym("(") { let _ = p.eat_sym(")") }
+                let ptype = parse_type_name(mut p)
+                let def_e: Option<u32> = if p.eat_sym("=") {
+                    .Some(parse_expr(mut p, 0i32)?)
+                } else {
+                    .None
+                }
+                params.push(VbaParam { name: pname, by_ref, is_optional: is_opt, type_name: ptype, default_expr: def_e })
+                if !p.eat_sym(",") { break }
+            }
+        }
+        let _ = p.eat_sym(")")
+    }
+    let ret_type = parse_type_name(mut p)
+    let body = parse_stmt_list(mut p, true)?
+    if p.eat_kw("End") { let _ = p.next() }
+    .Ok(VbaProc { name, kind, is_public, params, return_type: ret_type, body })
+}
+
+/// Parses one VBA module source string into a `VbaModuleAst`.
+pub fn parse_module(name: str, src: str) -> Result<VbaModuleAst, VbaSyntaxError> {
+    let toks = tokenize(src)
+    let p = Parser { toks, pos: 0u64, depth: 0u32, mod_ast: VbaModuleAst.new(name) }
+    loop {
+        p.skip_seps()
+        if p.peek().kind is .Eof { break }
+        if p.eat_kw("Attribute") {
+            p.skip_to_eol()
+            continue
+        }
+        if p.eat_kw("Option") {
+            if p.eat_kw("Explicit") { p.mod_ast.option_explicit = true }
+            else if p.eat_kw("Compare") { p.mod_ast.option_compare_text = p.eat_kw("Text") }
+            else if p.eat_kw("Base") {
+                p.mod_ast.option_base = std.num.parse_i64(p.next().text) catch { _ => 0i64 }
+            }
+            p.skip_to_eol()
+            continue
+        }
+        let is_pub = true
+        if p.eat_kw("Public") || p.eat_kw("Global") { is_pub = true }
+        else if p.eat_kw("Private") { is_pub = false }
+        else if p.eat_kw("Friend") { is_pub = false }
+        let _ = p.eat_kw("Static")
+
+        if p.is_kw("Sub") || p.is_kw("Function") || p.is_kw("Property") {
+            p.mod_ast.procs.push(parse_proc(mut p, is_pub)?)
+        } else if p.eat_kw("Type") {
+            let tname = p.next().text
+            p.skip_seps()
+            let fields: Vec<VbaField> = []
+            while !is_block_end(p, "End", "Type") && !(p.peek().kind is .Eof) {
+                let fnm = p.next().text
+                let ftn = parse_type_name(mut p)
+                fields.push(VbaField { name: fnm, type_name: ftn })
+                p.skip_seps()
+            }
+            if is_block_end(p, "End", "Type") { let _ = p.next(); let _ = p.next() }
+            p.mod_ast.types.push(VbaTypeDef { name: tname, fields })
+        } else if p.eat_kw("Enum") {
+            while !is_block_end(p, "End", "Enum") && !(p.peek().kind is .Eof) { let _ = p.next() }
+            if is_block_end(p, "End", "Enum") { let _ = p.next(); let _ = p.next() }
+        } else if p.eat_kw("Dim") || p.eat_kw("Const") {
+            let is_c = calc_value.ascii_eq_ci(p.toks[p.pos - 1u64].text, "Const")
+            let vars = parse_dim_vars(mut p, is_c)?
+            for v in vars { p.mod_ast.globals.push(v.clone()) }
+        } else if p.eat_kw("Declare") {
+            p.skip_to_eol()
+        } else {
+            p.skip_to_eol()
+        }
+    }
+    .Ok(p.mod_ast)
+}

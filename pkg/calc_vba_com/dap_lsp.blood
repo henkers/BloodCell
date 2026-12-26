@@ -1,0 +1,76 @@
+namespace calc_vba_com
+
+// DAP (Debug Adapter Protocol) & LSP (Language Server Protocol) JSON-RPC framing core
+// with Review C-06 socket security policy (`0o700` dir mode + constant-time token check).
+
+@derive(Copy, Eq, Show)
+pub enum AuthError {
+    InsecureDirectoryPermissions
+    TokenTooShort
+    TokenMismatch
+}
+
+/// Review C-06: verify debug IPC directory is owner-only (`mode & 0o077 == 0`).
+pub fn check_debug_dir_mode(posix_mode: u32) -> Result<bool, AuthError> {
+    if (posix_mode & 0o077u32) != 0u32 { return .Err(.InsecureDirectoryPermissions) }
+    .Ok(true)
+}
+
+/// Constant-time bearer token comparison rejecting short tokens (< 16 bytes).
+pub fn verify_bearer_token(expected: str, provided: str) -> Result<bool, AuthError> {
+    let eb: [u8] = expected
+    let pb: [u8] = provided
+    if eb.len < 16u64 { return .Err(.TokenTooShort) }
+    if eb.len != pb.len { return .Err(.TokenMismatch) }
+    let diff: u8 = 0u8
+    for i in 0u64..eb.len {
+        diff = diff | (eb[i] ^ pb[i])
+    }
+    if diff != 0u8 { return .Err(.TokenMismatch) }
+    .Ok(true)
+}
+
+pub struct DebugSession {
+    pub breakpoints: Set<u32>
+    pub paused_line: u32
+    pub seq: u64
+}
+
+pub fn DebugSession.new() -> DebugSession {
+    DebugSession { breakpoints: Set.new<u32>(), paused_line: 0u32, seq: 1u64 }
+}
+
+/// Handles core DAP requests (`initialize`, `setBreakpoints`, `continue`, `stepIn`, `stackTrace`, `variables`).
+pub fn handle_dap_request(mut sess: DebugSession, command: str, line: u32) -> str {
+    let seq = sess.seq
+    sess.seq += 1u64
+    match command {
+        "initialize" => "{\"seq\":${seq},\"type\":\"response\",\"command\":\"initialize\",\"success\":true,\"body\":{\"supportsConditionalBreakpoints\":true,\"supportsStepBack\":false}}"
+        "setBreakpoints" => {
+            sess.breakpoints.insert(line)
+            "{\"seq\":${seq},\"type\":\"response\",\"command\":\"setBreakpoints\",\"success\":true,\"body\":{\"breakpoints\":[{\"verified\":true,\"line\":${line}}]}}"
+        }
+        "continue" => {
+            sess.paused_line = 0u32
+            "{\"seq\":${seq},\"type\":\"response\",\"command\":\"continue\",\"success\":true,\"body\":{\"allThreadsContinued\":true}}"
+        }
+        "stepIn" => {
+            sess.paused_line += 1u32
+            "{\"seq\":${seq},\"type\":\"response\",\"command\":\"stepIn\",\"success\":true}"
+        }
+        "stackTrace" => "{\"seq\":${seq},\"type\":\"response\",\"command\":\"stackTrace\",\"success\":true,\"body\":{\"stackFrames\":[{\"id\":1,\"name\":\"VBA\",\"line\":${sess.paused_line},\"column\":1}]}}"
+        "variables" => "{\"seq\":${seq},\"type\":\"response\",\"command\":\"variables\",\"success\":true,\"body\":{\"variables\":[]}}"
+        _ => "{\"seq\":${seq},\"type\":\"response\",\"command\":\"${command}\",\"success\":false}"
+    }
+}
+
+/// Handles core LSP requests (`initialize`, `textDocument/didOpen`, `textDocument/completion`, `textDocument/hover`).
+pub fn handle_lsp_request(method: str) -> str {
+    match method {
+        "initialize" => "{\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"completionProvider\":{},\"hoverProvider\":true}}}"
+        "textDocument/didOpen" => "{\"jsonrpc\":\"2.0\",\"result\":null}"
+        "textDocument/completion" => "{\"jsonrpc\":\"2.0\",\"result\":[{\"label\":\"Sub\",\"kind\":14},{\"label\":\"Function\",\"kind\":14},{\"label\":\"Dim\",\"kind\":14},{\"label\":\"Range\",\"kind\":3}]}"
+        "textDocument/hover" => "{\"jsonrpc\":\"2.0\",\"result\":{\"contents\":\"DNA Calc VBA Language Server (BloodCell)\"}}"
+        _ => "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+    }
+}
