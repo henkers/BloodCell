@@ -132,10 +132,11 @@ pub fn X64Buf.idiv_rax_rcx_guarded(mut b: X64Buf, want_rem: bool) {
 }
 
 pub fn X64Buf.cmp_setcc_rax_rcx(mut b: X64Buf, cc: Cond64) {
-    // cmp rax, rcx; setcc al; movzx rax, al
+    // cmp rax, rcx; setcc al; movzx rax, al; neg rax (VBA True is -1)
     b.emit_u8(0x48u8); b.emit_u8(0x39u8); b.emit_u8(0xC8u8)
     b.emit_u8(0x0Fu8); b.emit_u8(0x90u8 + cc.code()); b.emit_u8(0xC0u8)
     b.emit_u8(0x48u8); b.emit_u8(0x0Fu8); b.emit_u8(0xB6u8); b.emit_u8(0xC0u8)
+    b.neg_rax()
 }
 
 pub fn X64Buf.test_rax(mut b: X64Buf) {

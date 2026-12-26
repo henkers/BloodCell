@@ -2,6 +2,8 @@ namespace calc_vba_jit
 
 // Blood-native VBA JIT compiler lowering numeric/loop/branch `VbaProcIr` bytecode directly
 // to executable x86-64 or ARM64 machine code (whichever this process runs) in an owned W^X arena (`mmap` RW -> `mprotect` RX -> `munmap`).
+// Values follow VM3 on both backends: True is -1 (so bitwise `Not`/`And`/`Or`/`Xor` also work on
+// Booleans), and unassigned locals start at 0 (Empty).
 // Strict parity contract: unsupported opcodes return `Err(JitError.UnsupportedInstr)` — NEVER silent fallback!
 
 extern service JitMem {
@@ -45,6 +47,20 @@ fn local_disp(slot: u32) -> i32 {
     -(((slot + 1u32) * 8u32).to_i32())
 }
 
+/// Integer image of a constant, or `None` if the integer-only JIT cannot represent it exactly.
+fn const_as_i64(val: calc_vba_ir.VbaConst) -> Option<i64> {
+    match val {
+        .Int { i } => .Some(i)
+        .Bool { b } => .Some(if b { -1i64 } else { 0i64 })
+        .Empty | .Null | .Nothing => .Some(0i64)
+        .Float { f } => {
+            // Fractions (and anything past 2^53) would silently change the result.
+            if f.is_finite() && f.abs() <= 9007199254740992.0 && f.to_i64().to_f64() == f { .Some(f.to_i64()) } else { .None }
+        }
+        .Text { .. } => .None
+    }
+}
+
 /// Compiles `VbaProcIr` to x86-64 bytes without mapping executable memory (safe on any arch / WASM32).
 pub fn compile_to_x64_bytes(proc: calc_vba_ir.VbaProcIr) -> Result<Vec<u8>, JitError> {
     if proc.code.len() == 0u64 { return .Err(.EmptyCode) }
@@ -60,6 +76,10 @@ pub fn compile_to_x64_bytes(proc: calc_vba_ir.VbaProcIr) -> Result<Vec<u8>, JitE
     buf.prologue(frame_bytes)
     if proc.param_count >= 1u32 { buf.store_rbp_rdi(-8i32) }
     if proc.param_count >= 2u32 { buf.store_rbp_rsi(-16i32) }
+    if locals_n > proc.param_count {
+        buf.mov_rax_imm64(0i64)
+        for slot in proc.param_count..locals_n { buf.store_rbp_rax(local_disp(slot)) }
+    }
 
     let pc_labels: Vec<u32> = []
     for _ in 0u64..proc.code.len() { pc_labels.push(buf.new_label()) }
@@ -71,13 +91,7 @@ pub fn compile_to_x64_bytes(proc: calc_vba_ir.VbaProcIr) -> Result<Vec<u8>, JitE
         let ins = proc.code[pc].clone()
         match ins {
             .LoadConst { val } => {
-                let imm: i64 = match val {
-                    .Int { i } => i
-                    .Bool { b } => if b { -1i64 } else { 0i64 }
-                    .Empty | .Null | .Nothing => 0i64
-                    .Float { f } => f.to_i64()
-                    .Text { .. } => return .Err(.UnsupportedInstr)
-                }
+                let imm = const_as_i64(val) ?? { return .Err(.UnsupportedInstr) }
                 buf.mov_rax_imm64(imm)
                 buf.store_rbp_rax(stack_disp(locals_n, sp))
                 sp += 1u32

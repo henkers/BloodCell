@@ -3,25 +3,8 @@ namespace calc_vba_jit
 // ARM64 lowering of numeric/loop/branch `VbaProcIr` bytecode, covering the same opcodes as
 // `compile_to_x64_bytes`. Frame: `[sp + 0..locals_n)` holds locals, then the operand stack.
 // Only the caller-saved X0-X2 are used, and generated code makes no calls.
-//
-// Values follow VM3: True is -1 (so bitwise `Not`/`And`/`Or`/`Xor` also work on Booleans),
-// and unassigned locals start at 0 (Empty).
 
 const A64_STACK_SLOTS: u32 = 64u32
-
-/// Integer image of a constant, or `None` if the integer-only JIT cannot represent it exactly.
-fn const_as_i64(val: calc_vba_ir.VbaConst) -> Option<i64> {
-    match val {
-        .Int { i } => .Some(i)
-        .Bool { b } => .Some(if b { -1i64 } else { 0i64 })
-        .Empty | .Null | .Nothing => .Some(0i64)
-        .Float { f } => {
-            // Fractions (and anything past 2^53) would silently change the result.
-            if f.is_finite() && f.abs() <= 9007199254740992.0 && f.to_i64().to_f64() == f { .Some(f.to_i64()) } else { .None }
-        }
-        .Text { .. } => .None
-    }
-}
 
 /// Records the operand-stack depth at a branch target. Every path into an instruction must
 /// agree on it, because stack positions are fixed frame slots.

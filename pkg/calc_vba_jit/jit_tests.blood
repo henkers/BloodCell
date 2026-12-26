@@ -1,5 +1,23 @@
 namespace calc_vba_jit
 
+fn bind_first(src: str) -> Option<calc_vba_ir.VbaProcIr> {
+    let m = calc_vba_syntax.parse_module("M", src).ok() ?? { return .None }
+    let procs = calc_vba_ir.bind_module(m).ok() ?? { return .None }
+    .Some(procs[0u64].clone())
+}
+
+/// Runs `F(a, b)` in both VM3 and the native JIT and requires the same answer.
+fn same_as_vm(body: str, a: i64, b: i64) -> bool needs { JitMem } {
+    let src = "Function F(ByVal a As Long, ByVal b As Long) As Long\r\n${body}\r\nEnd Function\r\n"
+    let proc = bind_first(src) ?? { return false }
+    let vm = calc_vba_vm.run_proc_i64([proc.clone()], "F", [.LongLong { i: a }, .LongLong { i: b }])
+    let want = vm.ok() ?? { return false }
+    let compiled = compile_jit(proc).ok() ?? { return false }
+    let got = compiled.call_i64(a, b)
+    compiled.free()
+    got == want
+}
+
 test "JIT executes SumTo natively with exact VM3 parity, strict no-fallback, and W^X cleanup" {
     let src = "Option Explicit\r\nFunction SumTo(ByVal n As Long) As Long\r\n  Dim i As Long, t As Long\r\n  t = 0\r\n  For i = 1 To n\r\n    t = t + i\r\n  Next i\r\n  SumTo = t\r\nEnd Function\r\nFunction BadStr() As String\r\n  BadStr = \"hello\"\r\nEnd Function\r\n"
     let m = calc_vba_syntax.parse_module("M", src).ok() ?? { assert false; return }
@@ -33,4 +51,41 @@ test "JIT executes SumTo natively with exact VM3 parity, strict no-fallback, and
         compiled.free()
         assert compiled.freed
     }
+}
+
+test "native JIT agrees with VM3" {
+    provide { JitMem } {
+        let pairs: Vec<(i64, i64)> = [(7i64, 3i64), (-7i64, 3i64), (7i64, -3i64), (-7i64, -3i64), (0i64, 5i64), (5i64, 5i64), (4294967296i64, 65537i64)]
+        let bodies: Vec<str> = [
+            "F = a + b", "F = a - b", "F = a * b", "F = a \\ b", "F = a Mod b", "F = -a",
+            "F = a And b", "F = a Or b", "F = a Xor b", "F = Not a",
+            "F = (a = b)", "F = (a <> b)", "F = (a < b)", "F = (a <= b)", "F = (a > b)", "F = (a >= b)",
+            "F = Not (a = b)", "F = (a < b) Xor True",
+            "If Not (a = b) Then\r\nF = 1\r\nElse\r\nF = 2\r\nEnd If",
+            "If a > b Then\r\nF = 1\r\nExit Function\r\nElseIf a = b Then\r\nF = 2\r\nElse\r\nF = 3\r\nEnd If\r\nF = F + 10",
+            "Dim z As Long\r\nF = z + a",
+            "F = 1311768467463790320 - a",
+            "F = -1311768467463790320 + a",
+            "F = 65536 + a",
+            "F = 2.0 + a",
+            "Dim i As Long, t As Long\r\nFor i = 10 To 1 Step -3\r\nt = t * 2 + i\r\nNext i\r\nF = t",
+            "Dim i As Long, j As Long\r\nFor i = 1 To 5\r\nFor j = 1 To 5\r\nIf j = 3 Then\r\nExit For\r\nEnd If\r\nF = F + i * j\r\nNext j\r\nNext i",
+            "Dim n As Long\r\nn = 5\r\nDo While n > 0\r\nF = F + n\r\nn = n - 1\r\nLoop",
+            "Select Case a\r\nCase 7, 5\r\nF = 100\r\nCase 0\r\nF = 200\r\nCase Else\r\nF = 300\r\nEnd Select",
+        ]
+        for body in bodies {
+            for p in pairs {
+                let same = same_as_vm(body, p.0, p.1)
+                if !same { let _ = dbg("${body} a=${p.0} b=${p.1}") }
+                assert same
+            }
+        }
+    }
+}
+
+test "x86-64 JIT refuses fractional constants instead of truncating them" {
+    let frac = bind_first("Function F() As Long\r\nF = 1.5 * 2\r\nEnd Function\r\n") ?? { assert false; return }
+    assert compile_to_x64_bytes(frac) is .Err(.UnsupportedInstr)
+    let whole = bind_first("Function F() As Long\r\nF = 2.0 * 2\r\nEnd Function\r\n") ?? { assert false; return }
+    assert compile_to_x64_bytes(whole) is .Ok(_)
 }
