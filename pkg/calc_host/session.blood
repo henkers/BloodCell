@@ -254,12 +254,12 @@ fn lower_ext(name: str) -> str {
         if b[i] == 46u8 { dot = i.to_i64() }
     }
     if dot < 0i64 || dot.to_u64() + 1u64 >= b.len { return "" }
-    let out = ""
+    let out = std.bytes.Bytes.new()
     for i in (dot.to_u64() + 1u64)..b.len {
         let ch = b[i]
         out.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
     }
-    out
+    (try out.to_str()).ok() ?? ""
 }
 
 pub fn book_open_bytes(mut s: HostSession, name: str, data: [u8], move motw: calc_security.MarkOfTheWeb) -> Result<u64, HostError> {

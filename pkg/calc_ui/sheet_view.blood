@@ -1,0 +1,340 @@
+namespace calc_ui
+
+// Read-only worksheet grid: opens a workbook, places rows and columns, and draws the cells that
+// fit. Row 0 and column 0 here are Excel's row 1 and column A.
+
+pub const ROW_HEAD_W: f32 = 56.0
+pub const COL_HEAD_H: f32 = 24.0
+const DEFAULT_ROW_PX: i64 = 24i64
+const DEFAULT_COL_PX: i64 = 77i64
+
+/// Opens workbook `bytes` and shows its first sheet. On failure the current workbook stays open
+/// and `status_text` says why. Values are the ones saved in the file; nothing is recalculated.
+/// The session's macro policy is Off, so macros never run.
+pub fn open_book_bytes(mut s: AppState, path: str, bytes: [u8]) -> bool {
+    let name = file_name(path)
+    let sess = calc_host.HostSession.new()
+    let id = calc_host.book_open_bytes(mut sess, name, bytes, .None).ok() ?? {
+        let why = if sess.last_error.is_empty() { "unsupported or damaged file" } else { sess.last_error.clone() }
+        s.status_text = "Could not open ${name}: ${why}"
+        return false
+    }
+    let .Some(book) = sess.books.remove(id) else { return false }
+    if book.doc.encrypted {
+        s.status_text = "Could not open ${name}: password-protected workbooks are not supported yet"
+        return false
+    }
+    s.last_opened_path = calc_security.normalize_mac_path(path)
+    let sheets = book.eng.host.sheets.len()
+    let missing: u64 = 0u64
+    for key in book.eng.host.formulas.keys() {
+        if book.origins.get_cloned(key) is .Some(.OutOfDate) { missing += 1u64 }
+    }
+    s.book = .Some(book)
+    show_sheet(mut s, 0u32)
+    let note = if missing > 0u64 { " · ${missing} formulas have no saved result (press Recalc)" } else { "" }
+    s.status_text = "Opened ${name} · ${sheets} ${if sheets == 1u64 { "sheet" } else { "sheets" }} · read-only${note}"
+    true
+}
+
+pub fn file_name(path: str) -> str {
+    let b: [u8] = path
+    let from: u64 = 0u64
+    for i in 0u64..b.len { if b[i] == 47u8 || b[i] == 92u8 { from = i + 1u64 } }
+    let out = std.bytes.Bytes.new()
+    for i in from..b.len { out.push_byte(b[i]) }
+    utf8(out)
+}
+
+/// Switches to sheet `index`, using its saved row heights and column widths.
+pub fn show_sheet(mut s: AppState, index: u32) {
+    let rows = RowColAxis.new(MAX_ROWS_GRID, DEFAULT_ROW_PX)
+    let cols = RowColAxis.new(MAX_COLS_GRID, DEFAULT_COL_PX)
+    let merged: Vec<calc_doc.MergedRange> = []
+    if s.book is .Some(book) {
+        if index.to_u64() >= book.eng.host.sheets.len() { return }
+        if index.to_u64() < book.doc.sheets.len() {
+            let sh = book.doc.sheets[index.to_u64()]
+            // Column widths are in characters (7 px each plus 5), row heights in points; both are
+            // enlarged by the same 1.2 that makes a default 20 px row 24.
+            for c in sh.col_widths.keys() {
+                let w = sh.col_widths.get_cloned(c) ?? 0.0
+                if c > 0u32 && w > 0.0 && w < 1000.0 { cols.set_size(c - 1u32, ((w * 7.0 + 5.0) * 1.2).to_i64()) }
+            }
+            for r in sh.row_heights.keys() {
+                let h = sh.row_heights.get_cloned(r) ?? 0.0
+                if r > 0u32 && h > 0.0 && h < 1000.0 { rows.set_size(r - 1u32, (h * 1.6).to_i64()) }
+            }
+            merged = sh.merged.clone()
+        }
+    }
+    s.rows = rows
+    s.cols = cols
+    s.merged = merged
+    s.sheet = index
+    s.scroll_x = 0i64
+    s.scroll_y = 0i64
+    select_cell(mut s, 0u32, 0u32)
+}
+
+/// Selects a cell (the top-left one of a merged range) and refreshes the formula bar.
+pub fn select_cell(mut s: AppState, row: u32, col: u32) {
+    let r = if row < MAX_ROWS_GRID { row } else { MAX_ROWS_GRID - 1u32 }
+    let c = if col < MAX_COLS_GRID { col } else { MAX_COLS_GRID - 1u32 }
+    for m in s.merged {
+        if r + 1u32 >= m.top && r + 1u32 <= m.bottom && c + 1u32 >= m.left && c + 1u32 <= m.right {
+            r = m.top - 1u32
+            c = m.left - 1u32
+            break
+        }
+    }
+    s.sel_row = r
+    s.sel_col = c
+    s.formula_text = ""
+    if s.book is .Some(book) {
+        s.formula_text = book.eng.get_formula(s.sheet, r + 1u32, c + 1u32)
+            ?? cell_text(book.eng.get_value(s.sheet, r + 1u32, c + 1u32), "General", book.eng.host.env.date_sys)
+    }
+}
+
+/// Moves the selection and scrolls just enough to keep it inside a `view_w` x `view_h` cell area.
+fn move_selection(mut s: AppState, dr: i64, dc: i64, view_w: i64, view_h: i64) {
+    let bottom = s.sel_row
+    let right = s.sel_col
+    for m in s.merged {
+        if m.top == s.sel_row + 1u32 && m.left == s.sel_col + 1u32 { bottom = m.bottom - 1u32; right = m.right - 1u32; break }
+    }
+    let r = (if dr > 0i64 { bottom } else { s.sel_row }).to_i64() + dr
+    let c = (if dc > 0i64 { right } else { s.sel_col }).to_i64() + dc
+    select_cell(mut s, (if r < 0i64 { 0i64 } else { r }).to_u32(), (if c < 0i64 { 0i64 } else { c }).to_u32())
+    s.scroll_y = scroll_to_show(s.rows, s.scroll_y, s.sel_row, view_h)
+    s.scroll_x = scroll_to_show(s.cols, s.scroll_x, s.sel_col, view_w)
+}
+
+fn scroll_to_show(a: RowColAxis, scroll: i64, idx: u32, view: i64) -> i64 {
+    let first = a.find_index_at_pixel(scroll)
+    if idx <= first { return a.prefix_sum(idx) }
+    // The grid always starts on a whole row or column, so advance by whole ones.
+    let end = a.prefix_sum(idx + 1u32)
+    while first < idx && end - a.prefix_sum(first) > view { first += 1u32 }
+    a.prefix_sum(first)
+}
+
+fn clamp_scroll(a: RowColAxis, px: i64) -> i64 {
+    let last = a.prefix_sum(a.count - 1u32)
+    if px < 0i64 { 0i64 } else if px > last { last } else { px }
+}
+
+fn wheel_px(d: f32) -> i64 {
+    if d > 0.0 { d.ceil().to_i64() } else { d.floor().to_i64() }
+}
+
+/// Grid point (including headers) to a cell, or `.None` over a header.
+fn cell_at(s: AppState, x: f32, y: f32) -> Option<(u32, u32)> {
+    if x < ROW_HEAD_W || y < COL_HEAD_H { return .None }
+    let left = s.cols.prefix_sum(s.cols.find_index_at_pixel(s.scroll_x))
+    let top = s.rows.prefix_sum(s.rows.find_index_at_pixel(s.scroll_y))
+    .Some((
+        s.rows.find_index_at_pixel(top + (y - COL_HEAD_H).to_i64()),
+        s.cols.find_index_at_pixel(left + (x - ROW_HEAD_W).to_i64()),
+    ))
+}
+
+fn grid_input(s: AppState, e: ui.InputEvent) -> ui.Reply<UiMsg> {
+    match e.kind {
+        .Down { button, .. } => {
+            if !(button is .Left) { return .Pass }
+            if cell_at(s, e.x, e.y) is .Some((row, col)) { return .Send(.SelectCell { row, col }) }
+            .Pass
+        }
+        .Wheel { dx, dy, .. } => {
+            // Shift turns an ordinary wheel sideways.
+            let sideways = e.mods.shift && dx == 0.0
+            .Send(.ScrollBy { dx: wheel_px(if sideways { dy } else { dx }), dy: if sideways { 0i64 } else { wheel_px(dy) } })
+        }
+        _ => .Pass
+    }
+}
+
+fn column_letters(col: u32) -> str {
+    let a1: [u8] = calc_value.format_a1(1u32, col + 1u32)
+    let out = ""
+    for ch in a1 { if ch >= 65u8 { out.push_byte(ch) } }
+    out
+}
+
+struct GridStyles {
+    head: ui.StyleId
+    head_on: ui.StyleId
+    left: ui.StyleId
+    right: ui.StyleId
+    center: ui.StyleId
+    error: ui.StyleId
+}
+
+fn one_line(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0u64
+    for ch in b {
+        // Cut only between characters, never inside a UTF-8 sequence.
+        if n >= 400u64 && (ch & 0xC0u8) != 0x80u8 { break }
+        out.push_byte(if ch < 32u8 { 32u8 } else { ch })
+        n += 1u64
+    }
+    utf8(out)
+}
+
+/// What fits in `chars` characters: General numbers lose decimals first, as in Excel, and any
+/// number that still does not fit becomes `###` so a cut-off number is never read as a whole one.
+fn fit_number(v: f64, text: str, general: bool, chars: u64) -> str {
+    if text.len() <= chars { return text.clone() }
+    if general && v.abs() < 1.0e15 && v.abs() >= 0.0001 {
+        let decs: u64 = 9u64
+        loop {
+            let fmt = if decs == 0u64 { "0" } else { "0." }
+            for _ in 0u64..decs { fmt.push("#") }
+            let t = cell_text(.Number { v }, fmt, .System1900)
+            let tb: [u8] = t
+            if tb.len <= chars && tb.len > 0u64 && tb[tb.len - 1u64] != 46u8 { return t }
+            if decs == 0u64 { break }
+            decs -= 1u64
+        }
+    }
+    "###"
+}
+
+fn draw_cell(book: calc_host.WorkbookState, sheet: u32, row: u32, col: u32, width: f32, height: f32, digit_w: f32, st: GridStyles, mut v: ui.View<UiMsg>) {
+    let val = book.eng.get_value(sheet, row + 1u32, col + 1u32)
+    let fmt = book.num_fmts.get_cloned(calc_fml.pack_cell_key(sheet, row + 1u32, col + 1u32)) ?? "General"
+    let text = one_line(cell_text(val, fmt, book.eng.host.env.date_sys))
+    let style = match val {
+        .Number { v: n } => {
+            text = fit_number(n, text, is_general(fmt), ((width - 8.0) / digit_w).to_u64())
+            st.right
+        }
+        .Bool { .. } => st.center
+        .Error { .. } | .NotModeled { .. } => st.error
+        _ => st.left
+    }
+    v.text_box("c${col}", text, .Fixed { pt: width }, .Fixed { pt: height }, style)
+}
+
+/// Draws headers, gridlines, visible cells, merged ranges and the selection in `gw` x `gh`.
+fn draw_grid(s: AppState, gw: f32, gh: f32, mut v: ui.View<UiMsg>) {
+    let p = calc_skin.SkinPalette.dark()
+    let text_c = ui.Color.from_rgb(p.text, 1.0)
+    let font = ui.Font { size_pt: 13.0, tabular_digits: true }
+    let pad = ui.Insets.xy(4.0, 3.0)
+    let bg = ui.Color.from_rgb(p.bg, 1.0)
+    let head_bg = ui.Color.from_rgb(p.header_bg, 1.0)
+    let accent = ui.Color.from_rgb(p.accent, 1.0)
+    let small = ui.Font { size_pt: 12.0 }
+    let st = GridStyles {
+        head: v.style(ui.Style { bg: .Some(head_bg), color: .Some(ui.Color.from_rgb(p.muted, 1.0)), font: small, text_align: .Some(.Center), pad, clip_children: true }),
+        head_on: v.style(ui.Style { bg: .Some(head_bg), color: .Some(accent), font: small, text_align: .Some(.Center), pad, clip_children: true }),
+        left: v.style(ui.Style { color: .Some(text_c), font, pad, clip_children: true }),
+        right: v.style(ui.Style { color: .Some(text_c), font, text_align: .Some(.Right), pad, clip_children: true }),
+        center: v.style(ui.Style { color: .Some(text_c), font, text_align: .Some(.Center), pad, clip_children: true }),
+        error: v.style(ui.Style { color: .Some(ui.Color.srgb(248u8, 113u8, 113u8, 1.0)), font, text_align: .Some(.Center), pad, clip_children: true }),
+    }
+    let measured = v.measure_text("0", font)
+    let digit_w = if measured > 1.0 { measured } else { 8.0 }
+    let grid_style = v.style(ui.Style { bg: .Some(bg), clip_children: true })
+    let merge_style = v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(ui.Color.from_rgb(p.grid_line, 1.0)), clip_children: true })
+    let sel_style = v.style(ui.Style { border_w: 2.0, border: .Some(accent) })
+    let stroke = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(p.grid_line, 1.0) }
+
+    // Edges of the visible rows and columns, in grid points; the last edge is past the far side.
+    let r0 = s.rows.find_index_at_pixel(s.scroll_y)
+    let c0 = s.cols.find_index_at_pixel(s.scroll_x)
+    let ys: Vec<f32> = [COL_HEAD_H]
+    let xs: Vec<f32> = [ROW_HEAD_W]
+    while ys[ys.len() - 1u64] < gh && ys.len() < 250u64 && r0.to_u64() + ys.len() <= MAX_ROWS_GRID.to_u64() {
+        ys.push(ys[ys.len() - 1u64] + s.rows.size_of(r0 + ys.len().to_u32() - 1u32).to_f32())
+    }
+    while xs[xs.len() - 1u64] < gw && xs.len() < 250u64 && c0.to_u64() + xs.len() <= MAX_COLS_GRID.to_u64() {
+        xs.push(xs[xs.len() - 1u64] + s.cols.size_of(c0 + xs.len().to_u32() - 1u32).to_f32())
+    }
+    let nr = ys.len() - 1u64
+    let nc = xs.len() - 1u64
+    let size = ui.Size { w: gw, h: gh }
+
+    v.stack("grid", ui.Box { w: .Fixed { pt: gw }, h: .Fixed { pt: gh }, style: grid_style }) { mut v =>
+        v.canvas("row_lines", size) { mut c, _ =>
+            for y in ys { c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(gw, y), stroke) }
+        }
+        v.canvas("col_lines", size) { mut c, _ =>
+            for x in xs { c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, gh), stroke) }
+        }
+        v.col("cells", ui.Box { h: .Fixed { pt: gh } }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed { pt: COL_HEAD_H } }) { mut v =>
+                v.text_box("corner", "", .Fixed { pt: ROW_HEAD_W }, .Fixed { pt: COL_HEAD_H }, st.head)
+                for i in 0u64..nc {
+                    let col = c0 + i.to_u32()
+                    v.text_box("h${col}", column_letters(col), .Fixed { pt: xs[i + 1u64] - xs[i] }, .Fixed { pt: COL_HEAD_H },
+                        if col == s.sel_col { st.head_on } else { st.head })
+                }
+            }
+            for j in 0u64..nr {
+                let row = r0 + j.to_u32()
+                let h = ys[j + 1u64] - ys[j]
+                v.row_ix(row.to_u64(), ui.Box { h: .Fixed { pt: h } }) { mut v =>
+                    v.text_box("n", "${row + 1u32}", .Fixed { pt: ROW_HEAD_W }, .Fixed { pt: h }, if row == s.sel_row { st.head_on } else { st.head })
+                    if s.book is .Some(book) {
+                        let i: u64 = 0u64
+                        while i < nc {
+                            // Text runs over the empty cells to its right; empty cells become one gap.
+                            let col = c0 + i.to_u32()
+                            let val = book.eng.get_value(s.sheet, row + 1u32, col + 1u32)
+                            let end = i + 1u64
+                            if val.is_empty() || val is .Text { .. } {
+                                while end < nc && book.eng.get_value(s.sheet, row + 1u32, c0 + end.to_u32() + 1u32).is_empty() { end += 1u64 }
+                            }
+                            let w = xs[end] - xs[i]
+                            if val.is_empty() {
+                                v.rect("g${col}", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } })
+                            } else {
+                                draw_cell(book, s.sheet, row, col, w, h, digit_w, st, mut v)
+                            }
+                            i = end
+                        }
+                    }
+                }
+            }
+        }
+        if s.book is .Some(book) {
+            for k in 0u64..s.merged.len() {
+                let m = s.merged[k]
+                if visible_rect(s, m, r0, c0, xs, ys) is .Some(b) {
+                    v.stack_at("merge_at", k, ui.Box { h: .Fill, pad: ui.Insets { left: b.x, top: b.y } }) { mut v =>
+                        v.stack("merge", ui.Box { w: .Fixed { pt: b.w }, h: .Fixed { pt: b.h }, style: merge_style }) { mut v =>
+                            draw_cell(book, s.sheet, m.top - 1u32, m.left - 1u32, b.w, b.h, digit_w, st, mut v)
+                        }
+                    }
+                }
+            }
+        }
+        let sel = calc_doc.MergedRange { top: s.sel_row + 1u32, left: s.sel_col + 1u32, bottom: s.sel_row + 1u32, right: s.sel_col + 1u32 }
+        for m in s.merged { if m.top == sel.top && m.left == sel.left { sel = m.clone() } }
+        if visible_rect(s, sel, r0, c0, xs, ys) is .Some(b) {
+            v.stack("sel_at", ui.Box { h: .Fill, pad: ui.Insets { left: b.x, top: b.y } }) { mut v =>
+                v.rect("sel", ui.Box { w: .Fixed { pt: b.w }, h: .Fixed { pt: b.h }, style: sel_style })
+            }
+        }
+    }
+    v.on_input() { move e => grid_input(s, e) }
+}
+
+/// The part of `m` inside the drawn rows and columns.
+fn visible_rect(s: AppState, m: calc_doc.MergedRange, r0: u32, c0: u32, xs: Vec<f32>, ys: Vec<f32>) -> Option<ui.Rect> {
+    if m.top == 0u32 || m.left == 0u32 || m.bottom <= r0 || m.right <= c0 { return .None }
+    let t = if m.top - 1u32 > r0 { (m.top - 1u32 - r0).to_u64() } else { 0u64 }
+    let l = if m.left - 1u32 > c0 { (m.left - 1u32 - c0).to_u64() } else { 0u64 }
+    let nr = ys.len() - 1u64
+    let nc = xs.len() - 1u64
+    if t >= nr || l >= nc { return .None }
+    let b = if (m.bottom - r0).to_u64() < nr { (m.bottom - r0).to_u64() } else { nr }
+    let r = if (m.right - c0).to_u64() < nc { (m.right - c0).to_u64() } else { nc }
+    .Some(ui.Rect { x: xs[l], y: ys[t], w: xs[r] - xs[l], h: ys[b] - ys[t] })
+}

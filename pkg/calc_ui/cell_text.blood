@@ -1,0 +1,309 @@
+namespace calc_ui
+
+// Text shown in a grid cell. Number formats this file does not fully understand fall back to
+// General, so an unsupported format shows the plain value rather than a wrong one.
+
+/// Display text of `val` under Excel number format `fmt`.
+pub fn cell_text(val: calc_value.CellValue, fmt: str, sys: calc_value.DateSystem) -> str {
+    match val {
+        .Number { v } => number_text(v, fmt, sys) ?? general_text(v)
+        .NotModeled { .. } => "#CALC!"
+        _ => val.to_display_str()
+    }
+}
+
+/// General format, with exponents written as Excel does (`1E+20`, `1E-07`).
+fn general_text(v: f64) -> str {
+    let raw = calc_value.format_excel_number(v)
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] != 101u8 { out.push_byte(b[i]); i += 1u64; continue }
+        i += 1u64
+        let minus = i < b.len && b[i] == 45u8
+        if i < b.len && (b[i] == 45u8 || b[i] == 43u8) { i += 1u64 }
+        out.push_str(if minus { "E-" } else { "E+" })
+        if b.len - i == 1u64 { out.push_byte(48u8) }
+    }
+    utf8(out)
+}
+
+fn is_general(fmt: str) -> bool {
+    let f = fmt.trim()
+    f.is_empty() || f == "@" || calc_value.ascii_eq_ci(f, "General")
+}
+
+fn number_text(v: f64, fmt: str, sys: calc_value.DateSystem) -> Option<str> {
+    if is_general(fmt) || !v.is_finite() { return .None }
+    let sections = split_sections(fmt)
+    let n = sections.len()
+    if v < 0.0 && n >= 2u64 { return section_text(-v, false, sections[1u64], sys) }
+    if v == 0.0 && n >= 3u64 { return section_text(0.0, false, sections[2u64], sys) }
+    section_text(v.abs(), v < 0.0, sections[0u64], sys)
+}
+
+fn utf8(b: std.bytes.Bytes) -> str { (try b.to_str()).ok() ?? "" }
+
+/// Splits on `;` outside quotes, escapes and brackets.
+fn split_sections(fmt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let b: [u8] = fmt
+    let quoted = false
+    let i: u64 = 0u64
+    while i < b.len {
+        let ch = b[i]
+        if ch == 92u8 && !quoted && i + 1u64 < b.len {
+            cur.push_byte(ch)
+            cur.push_byte(b[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if ch == 34u8 { quoted = !quoted }
+        if ch == 59u8 && !quoted { out.push(utf8(cur)); cur.clear() } else { cur.push_byte(ch) }
+        i += 1u64
+    }
+    out.push(utf8(cur))
+    out
+}
+
+/// One format section applied to a non-negative `v`; `neg` asks for a leading minus sign.
+fn section_text(v: f64, neg: bool, sec: str, sys: calc_value.DateSystem) -> Option<str> {
+    let b: [u8] = sec
+    let before = ""
+    let core = ""
+    let after = ""
+    let dated = false
+    let pct = false
+    let i: u64 = 0u64
+    while i < b.len {
+        let ch = b[i]
+        if (ch | 32u8) == 97u8 && has_ampm_at(b, i) { dated = true; i += 5u64; continue }
+        let lit = std.bytes.Bytes.new()
+        if ch == 34u8 {
+            i += 1u64
+            while i < b.len && b[i] != 34u8 { lit.push_byte(b[i]); i += 1u64 }
+        } else if ch == 92u8 {
+            i += 1u64
+            if i < b.len { lit.push_byte(b[i]) }
+        } else if ch == 95u8 || ch == 42u8 {
+            // `_x` leaves the width of x, `*x` repeats x to fill the cell.
+            if ch == 95u8 { lit.push_byte(32u8) }
+            i += 1u64
+        } else if ch == 91u8 {
+            let tag_b = std.bytes.Bytes.new()
+            i += 1u64
+            while i < b.len && b[i] != 93u8 { tag_b.push_byte(b[i]); i += 1u64 }
+            let tag = utf8(tag_b)
+            let tb: [u8] = tag
+            if tb.len > 0u64 && tb[0u64] == 36u8 {
+                for k in 1u64..tb.len {
+                    if tb[k] == 45u8 { break }
+                    lit.push_byte(tb[k])
+                }
+            } else if !is_color(tag) {
+                return .None // elapsed time and conditions
+            }
+        } else if ch == 48u8 || ch == 35u8 || ch == 44u8 || ch == 46u8 {
+            if !after.is_empty() || pct { return .None }
+            core.push_byte(ch)
+        } else if ch == 37u8 {
+            pct = true
+            lit.push_byte(37u8)
+        } else if is_date_letter(ch) {
+            dated = true
+        } else if (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 63u8 || ch == 64u8 {
+            return .None // exponents, fractions, text placeholders
+        } else {
+            lit.push_byte(ch)
+        }
+        if core.is_empty() { before.push(utf8(lit)) } else { after.push(utf8(lit)) }
+        i += 1u64
+    }
+    if dated {
+        // A comma or dot between date parts is plain text; digits (fractions of a second) are not supported.
+        if neg || core.contains("0") || core.contains("#") { return .None }
+        return date_text(v, sec, sys)
+    }
+    let sign = if neg { "-" } else { "" }
+    if core.is_empty() { return .Some("${sign}${before}${after}") }
+    let digits = digits_text(if pct { v * 100.0 } else { v }, core) ?? { return .None }
+    .Some("${sign}${before}${digits}${after}")
+}
+
+fn is_color(tag: str) -> bool {
+    let t = calc_value.ascii_lower(tag)
+    match t {
+        "red" | "black" | "blue" | "green" | "yellow" | "white" | "cyan" | "magenta" => true
+        _ => t.starts_with("color")
+    }
+}
+
+fn has_ampm_at(b: [u8], at: u64) -> bool {
+    let want: [u8] = "am/pm"
+    if at + 5u64 > b.len { return false }
+    for k in 0u64..5u64 { if calc_value.ascii_lower_byte(b[at + k]) != want[k] { return false } }
+    true
+}
+
+fn is_date_letter(ch: u8) -> bool {
+    let c = ch | 32u8
+    c == 121u8 || c == 109u8 || c == 100u8 || c == 104u8 || c == 115u8
+}
+
+/// Applies digit placeholders such as `#,##0.00` to a non-negative number.
+fn digits_text(v: f64, core: str) -> Option<str> {
+    let b: [u8] = core
+    let grouped = false
+    let dot = false
+    let int_min: u64 = 0u64
+    let decs: u64 = 0u64
+    let dec_min: u64 = 0u64
+    for i in 0u64..b.len {
+        let ch = b[i]
+        if ch == 46u8 {
+            if dot { return .None }
+            dot = true
+        } else if ch == 44u8 {
+            // A comma with no digit after it divides by a thousand, which is not supported.
+            if dot || i + 1u64 >= b.len || b[i + 1u64] == 46u8 { return .None }
+            grouped = true
+        } else if dot {
+            decs += 1u64
+            if ch == 48u8 { dec_min = decs }
+        } else if ch == 48u8 || int_min > 0u64 {
+            int_min += 1u64
+        }
+    }
+    if decs > 15u64 { return .None }
+    let scale: u64 = 1u64
+    for _ in 0u64..decs { scale *= 10u64 }
+    let scaled = v * scale.to_f64()
+    if !(scaled < 9.0e15) { return .None }
+    // Nudge by a relative epsilon so 1.005 (stored as 1.00499...) rounds up as Excel shows it.
+    let units = (scaled * (1.0 + 4.0e-16) + 0.5).floor().to_u64()
+    let whole = "${units / scale}"
+    while whole.len() < int_min { whole = "0${whole}" }
+    let out = ""
+    let wb: [u8] = whole
+    for i in 0u64..wb.len {
+        if grouped && i > 0u64 && (wb.len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push_byte(wb[i])
+    }
+    if dot {
+        let frac = "${units % scale}"
+        while frac.len() < decs { frac = "0${frac}" }
+        let fb: [u8] = frac
+        let keep = decs
+        while keep > dec_min && fb[keep - 1u64] == 48u8 { keep -= 1u64 }
+        out.push(".")
+        for i in 0u64..keep { out.push_byte(fb[i]) }
+    }
+    .Some(out)
+}
+
+fn two(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
+
+/// Renders the date and time letters of one format section.
+fn date_text(v: f64, sec: str, sys: calc_value.DateSystem) -> Option<str> {
+    if v >= 3_000_000.0 { return .None }
+    let day = v.floor().to_i64()
+    let secs = ((v - v.floor()) * 86400.0 + 0.5).floor().to_i64()
+    if secs >= 86400i64 { day += 1i64; secs -= 86400i64 }
+    let months: [str] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let days: [str] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let lower = calc_value.ascii_lower(sec)
+    let b: [u8] = lower
+    let raw: [u8] = sec
+    let ampm = lower.contains("am/pm")
+    let hour = secs / 3600i64
+    let minute = (secs / 60i64) % 60i64
+    let out = std.bytes.Bytes.new()
+    let after_hour = false
+    let i: u64 = 0u64
+    while i < b.len {
+        let ch = b[i]
+        if ch == 34u8 {
+            i += 1u64
+            while i < b.len && b[i] != 34u8 { out.push_byte(raw[i]); i += 1u64 }
+            i += 1u64
+            continue
+        }
+        if ch == 92u8 {
+            if i + 1u64 < b.len { out.push_byte(raw[i + 1u64]) }
+            i += 2u64
+            continue
+        }
+        if ch == 91u8 {
+            while i < b.len && b[i] != 93u8 { i += 1u64 }
+            i += 1u64
+            continue
+        }
+        if ch == 97u8 && has_ampm_at(b, i) {
+            out.push_str(if hour >= 12i64 { "PM" } else { "AM" })
+            i += 5u64
+            continue
+        }
+        if !is_date_letter(ch) {
+            out.push_byte(raw[i])
+            i += 1u64
+            continue
+        }
+        let run: u64 = 0u64
+        while i < b.len && b[i] == ch { run += 1u64; i += 1u64 }
+        if ch == 104u8 {
+            let h = if ampm { if hour % 12i64 == 0i64 { 12i64 } else { hour % 12i64 } } else { hour }
+            out.push_str(if run >= 2u64 { two(h) } else { "${h}" })
+            after_hour = true
+            continue
+        }
+        if ch == 115u8 {
+            let s = secs % 60i64
+            out.push_str(if run >= 2u64 { two(s) } else { "${s}" })
+            continue
+        }
+        // `m` means minutes right after hours or right before seconds.
+        if ch == 109u8 && run <= 2u64 {
+            let k = i
+            while k < b.len && !is_date_letter(b[k]) { k += 1u64 }
+            if after_hour || (k < b.len && b[k] == 115u8) {
+                out.push_str(if run == 2u64 { two(minute) } else { "${minute}" })
+                after_hour = false
+                continue
+            }
+        }
+        let .Ok((y, m, d)) = calc_value.serial_to_ymd(day, sys) else { return .None }
+        if ch == 121u8 {
+            out.push_str(if run <= 2u64 { two((y % 100i32).to_i64()) } else { "${y}" })
+        } else if ch == 109u8 {
+            let name = months[(m - 1i32).to_u64()]
+            out.push_str(match run {
+                1u64 => "${m}"
+                2u64 => two(m.to_i64())
+                3u64 => first_three(name)
+                4u64 => name.clone()
+                _ => return .None
+            })
+        } else {
+            // Excel numbers 1 January 1900 as a Sunday; the 1904 system starts on a Friday.
+            let wd = if sys is .System1904 { (day + 5i64) % 7i64 } else { (day + 6i64) % 7i64 }
+            let name = days[wd.to_u64()]
+            out.push_str(match run {
+                1u64 => "${d}"
+                2u64 => two(d.to_i64())
+                3u64 => first_three(name)
+                _ => name.clone()
+            })
+        }
+        after_hour = false
+    }
+    .Some(utf8(out))
+}
+
+fn first_three(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    for i in 0u64..3u64 { out.push_byte(b[i]) }
+    out
+}

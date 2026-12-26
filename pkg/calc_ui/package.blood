@@ -16,6 +16,9 @@ Package {
         Dep { name: "calc_value" }
         Dep { name: "calc_host" }
         Dep { name: "calc_skin" }
+        Dep { name: "calc_doc" }
+        Dep { name: "calc_fml" }
+        Dep { name: "calc_security" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.tokens", source: .Blood }
     ]

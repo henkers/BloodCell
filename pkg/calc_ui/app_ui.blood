@@ -13,7 +13,12 @@ pub enum UiMsg {
     Recalculate
     NewWindow
     QuitAll
+    /// Shows the system Open dialog; handled by the desktop app, which has file access.
+    PickFile
     OpenFile { path: str }
+    ShowSheet { index: u32 }
+    /// Arrow and page keys; `view_w` and `view_h` are the cell area's size when the key was bound.
+    MoveSelection { rows: i64, cols: i64, view_w: i64, view_h: i64 }
 }
 
 pub struct AppState {
@@ -29,6 +34,11 @@ pub struct AppState {
     pub os: calc_skin.PlatformOs
     pub dirty_tiles: u64
     pub should_quit: bool
+    pub book: Option<calc_host.WorkbookState>
+    pub sheet: u32
+    pub rows: RowColAxis
+    pub cols: RowColAxis
+    pub merged: Vec<calc_doc.MergedRange>
 }
 
 pub fn AppState.new(os: calc_skin.PlatformOs) -> AppState {
@@ -38,13 +48,18 @@ pub fn AppState.new(os: calc_skin.PlatformOs) -> AppState {
         sel_col: 0u32,
         scroll_x: 0i64,
         scroll_y: 0i64,
-        formula_text: "=SUM(A1:A10)",
-        status_text: "Ready (BloodCell 1,048,576 x 16,384 Fenwick virtual grid)",
+        formula_text: "",
+        status_text: "Press Open to choose a workbook",
         window_count: 1u32,
         last_opened_path: "",
         os,
         dirty_tiles: 0u64,
         should_quit: false,
+        book: .None,
+        sheet: 0u32,
+        rows: RowColAxis.new(MAX_ROWS_GRID, DEFAULT_ROW_PX),
+        cols: RowColAxis.new(MAX_COLS_GRID, DEFAULT_COL_PX),
+        merged: [],
     }
 }
 
@@ -56,18 +71,26 @@ pub fn apply_msg(mut s: AppState, msg: UiMsg) {
             s.status_text = "View: ${view.label()}"
         }
         .SelectCell { row, col } => {
-            s.sel_row = if row < MAX_ROWS_GRID { row } else { MAX_ROWS_GRID - 1u32 }
-            s.sel_col = if col < MAX_COLS_GRID { col } else { MAX_COLS_GRID - 1u32 }
+            select_cell(mut s, row, col)
             s.status_text = "Selected ${calc_value.format_a1(s.sel_row + 1u32, s.sel_col + 1u32)}"
         }
         .ScrollBy { dx, dy } => {
-            let nx = s.scroll_x + dx
-            let ny = s.scroll_y + dy
-            s.scroll_x = if nx < 0i64 { 0i64 } else { nx }
-            s.scroll_y = if ny < 0i64 { 0i64 } else { ny }
+            s.scroll_x = clamp_scroll(s.cols, s.scroll_x + dx)
+            s.scroll_y = clamp_scroll(s.rows, s.scroll_y + dy)
         }
         .Recalculate => {
-            s.status_text = "Recalculated"
+            match move s.book {
+                .Some(book) => {
+                    calc_host.calculate(mut book, true)
+                    s.status_text = "Recalculated ${book.eng.host.formulas.len()} formulas"
+                    s.book = .Some(move book)
+                }
+                .None => {
+                    s.status_text = "No workbook open"
+                    s.book = .None
+                }
+            }
+            select_cell(mut s, s.sel_row, s.sel_col)
         }
         .NewWindow => {
             s.window_count += 1u32
@@ -81,7 +104,16 @@ pub fn apply_msg(mut s: AppState, msg: UiMsg) {
         }
         .OpenFile { path } => {
             s.last_opened_path = calc_security.normalize_mac_path(path)
-            s.status_text = "Opened ${s.last_opened_path}"
+            s.status_text = "Opening ${s.last_opened_path}"
+        }
+        .PickFile => {}
+        .ShowSheet { index } => {
+            show_sheet(mut s, index)
+            s.status_text = "Sheet ${index + 1u32}"
+        }
+        .MoveSelection { rows, cols, view_w, view_h } => {
+            move_selection(mut s, rows, cols, view_w, view_h)
+            s.status_text = "Selected ${calc_value.format_a1(s.sel_row + 1u32, s.sel_col + 1u32)}"
         }
     }
 }
@@ -89,6 +121,7 @@ pub fn apply_msg(mut s: AppState, msg: UiMsg) {
 /// Applies state updates including Mac multi-window creation, QuitAll, and Finder openURLs.
 pub fn app_on(mut s: AppState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
     apply_msg(mut s, msg)
+    if s.should_quit { cmds.quit() }
     move cmds
 }
 
@@ -96,23 +129,38 @@ pub fn app_on(mut s: AppState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui
 pub fn app_draw(s: AppState, mut v: ui.View<UiMsg>) {
     let t = ui.Theme.dark()
     let root_style = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
-    let bar_style = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(6.0), radius: 6.0 })
-    let cell_style = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(4.0), radius: 4.0 })
+    let bar_style = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(6.0), radius: 6.0, clip_children: true })
     let title_style = v.style(ui.Style { font: ui.Font { scale: 1.15, face: ui.FACE_USER } })
+    let tab_on = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(calc_skin.SkinPalette.dark().accent, 1.0)), color: .Some(t.bg), pad: ui.Insets.xy(10.0, 3.0), radius: 4.0 })
+    let tab_off = v.style(ui.Style { color: .Some(t.text), pad: ui.Insets.xy(10.0, 3.0), radius: 4.0 })
+    // Every bar has a fixed height so the grid knows exactly how much room is left.
+    let bar = ui.Box { h: .Fixed { pt: BAR_H }, gap: 8.0, align: .Center, style: bar_style }
+    let gw = at_least(v.width() - 16.0, 100.0)
+    let gh = at_least(v.height() - 16.0 - 4.0 * (BAR_H + 6.0), 60.0)
+    let view_w = (gw - ROW_HEAD_W).to_i64()
+    let view_h = (gh - COL_HEAD_H).to_i64()
 
     v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root_style }) { mut v =>
         // Cross-platform Cmd/Ctrl bindings (Mac PR #2)
-        if s.os is .MacOs {
-            v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, .QuitAll)
-            v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods { cmd: true }, .NewWindow)
-        } else {
-            v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods { ctrl: true }, .NewWindow)
-        }
-        v.key(ui.KeyIn.Escape, ui.Mods {}, .QuitAll)
+        let mac = s.os is .MacOs
+        let primary = ui.Mods { cmd: mac, ctrl: !mac }
+        if mac { v.key(ui.KeyIn.Char { ch: 113u32 }, primary, .QuitAll) }
+        v.key(ui.KeyIn.Char { ch: 110u32 }, primary, .NewWindow)
+        v.key(ui.KeyIn.Char { ch: 111u32 }, primary, .PickFile)
+        let page = at_least((view_h / DEFAULT_ROW_PX).to_f32() - 1.0, 1.0).to_i64()
+        v.key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection { rows: -1i64, cols: 0i64, view_w, view_h })
+        v.key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection { rows: 1i64, cols: 0i64, view_w, view_h })
+        v.key(ui.KeyIn.Left, ui.Mods {}, .MoveSelection { rows: 0i64, cols: -1i64, view_w, view_h })
+        v.key(ui.KeyIn.Right, ui.Mods {}, .MoveSelection { rows: 0i64, cols: 1i64, view_w, view_h })
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .MoveSelection { rows: -page, cols: 0i64, view_w, view_h })
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .MoveSelection { rows: page, cols: 0i64, view_w, view_h })
 
         // Top toolbar & view switcher (7 views)
-        v.row("toolbar", ui.Box { h: .Hug, gap: 8.0, style: bar_style }) { mut v =>
-            v.text("brand", "DNA Calc (BloodCell)", title_style)
+        v.row("toolbar", bar) { mut v =>
+            // Room for the window's close, minimize and zoom buttons, which macOS draws over the view.
+            if mac { v.rect("window_buttons", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 1.0 } }) }
+            v.text("brand", if s.book is .Some(book) { book.name.clone() } else { "DNA Calc (BloodCell)" }, title_style)
+            v.button("open", "Open…", .PickFile)
             v.button("v_classic", "Classic", .SetView { view: .Classic })
             v.button("v_explorer", "Explorer", .SetView { view: .Explorer })
             v.button("v_inspector", "Inspector", .SetView { view: .Inspector })
@@ -123,32 +171,36 @@ pub fn app_draw(s: AppState, mut v: ui.View<UiMsg>) {
         }
 
         // Formula bar
-        v.row("formula_bar", ui.Box { h: .Hug, gap: 8.0, style: bar_style }) { mut v =>
+        v.row("formula_bar", bar) { mut v =>
             v.text("addr", calc_value.format_a1(s.sel_row + 1u32, s.sel_col + 1u32), ui.StyleId.none())
-            v.text("fx", "fx: ${s.formula_text}", ui.StyleId.none())
+            v.text("fx", "fx: ${one_line(s.formula_text)}", ui.StyleId.none())
         }
 
-        // Virtualized spreadsheet surface
-        v.col("sheet", ui.Box { h: .Fill, gap: 2.0, style: cell_style }) { mut v =>
-            v.text("view_hdr", "Active View: ${s.active_view.label()}", ui.StyleId.none())
-            v.canvas("grid_canvas", ui.Size { w: 800.0, h: 400.0 }) { mut c, _ =>
-                let line_col = ui.Color.srgb(51u8, 65u8, 85u8, 1.0)
-                let stroke = ui.canvas.StrokeStyle { width: 1.0, ink: line_col }
-                for r in 0u32..16u32 {
-                    let y = (r * 24u32).to_f32()
-                    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(800.0, y), stroke)
+        draw_grid(s, gw, gh, mut v)
+
+        // Sheet tabs: ten at a time, always including the current one
+        v.row("tabs", bar) { mut v =>
+            if s.book is .Some(book) {
+                let n = book.eng.host.sheets.len().to_u32()
+                let from = s.sheet / TABS_SHOWN * TABS_SHOWN
+                let to = if from + TABS_SHOWN < n { from + TABS_SHOWN } else { n }
+                if from > 0u32 { v.button("tabs_prev", "‹", .ShowSheet { index: from - 1u32 }) }
+                for i in from..to {
+                    v.button_styled("tab${i}", book.eng.host.sheets[i.to_u64()], if i == s.sheet { tab_on } else { tab_off }, .ShowSheet { index: i })
                 }
-                for col in 0u32..9u32 {
-                    let x = (col * 88u32).to_f32()
-                    c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 384.0), stroke)
-                }
+                if to < n { v.button("tabs_next", "›", .ShowSheet { index: to }) }
             }
         }
 
         // Status bar
-        v.row("status", ui.Box { h: .Hug, gap: 12.0, style: bar_style }) { mut v =>
+        v.row("status", bar) { mut v =>
             v.text("status_txt", s.status_text, ui.StyleId.none())
             v.text("win_txt", "Windows: ${s.window_count}", ui.StyleId.none())
         }
     }
 }
+
+const BAR_H: f32 = 40.0
+const TABS_SHOWN: u32 = 10u32
+
+fn at_least(x: f32, low: f32) -> f32 { if x > low { x } else { low } }

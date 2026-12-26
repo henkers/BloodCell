@@ -1,17 +1,45 @@
 namespace dna_calc_desktop
 
 fn detect_os() -> calc_skin.PlatformOs {
-    match std.os.target_os() {
-        1u8 => .Windows
-        2u8 => .MacOs
-        _ => .Linux
+    if std.os.macos() { .MacOs } else if std.os.windows() { .Windows } else { .Linux }
+}
+
+/// Reads and shows the workbook at `path`; problems go to the status bar.
+fn open_path(mut s: calc_ui.AppState, path: str) needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? {
+        s.status_text = "Could not read ${path}"
+        return
+    }
+    let _ = calc_ui.open_book_bytes(mut s, path, bytes.view_of())
+}
+
+fn pick_file(mut s: calc_ui.AppState) needs { std.sys.Fs, ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Open workbook"),
+        allowed_extensions: ["xlsx", "xlsm", "xltx", "xltm", "xlam", "xlsb", "xls", "xla", "xlt", "csv", "tsv"],
+    }
+    match try ui.desktop.open_files(opts) {
+        .Ok(.Some(paths)) => { if paths.len() > 0u64 { open_path(mut s, paths[0u64]) } }
+        .Ok(.None) => {} // cancelled
+        .Err(_) => { s.status_text = "The Open dialog is not available" }
     }
 }
 
-pub fn main() -> u8 {
-    let os = detect_os()
-    let init = calc_ui.AppState.new(os)
-    provide { ui.WindowHost } {
-        ui.run("DNA Calc (BloodCell)", 1280.0, 800.0, init, calc_ui.app_draw, calc_ui.app_on)
+/// `calc_ui.app_on` plus the messages that need the file system or a system dialog.
+fn on(mut s: calc_ui.AppState, move msg: calc_ui.UiMsg, move cmds: ui.Cmds<calc_ui.UiMsg>) -> ui.Cmds<calc_ui.UiMsg> needs { std.sys.Fs, ui.desktop.Host } {
+    match msg {
+        .PickFile => { pick_file(mut s); return move cmds }
+        .OpenFile { path } => { open_path(mut s, path); return move cmds }
+        _ => {}
+    }
+    calc_ui.app_on(mut s, move msg, move cmds)
+}
+
+/// `dna_calc_desktop [workbook]`
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    let init = calc_ui.AppState.new(detect_os())
+    if std.sys.Env.arg(0u64) is .Some(path) { open_path(mut init, path) }
+    provide { ui.WindowHost, ui.desktop.Host.Live } {
+        ui.run("DNA Calc (BloodCell)", 1280.0, 800.0, move init, calc_ui.app_draw, on)
     }
 }

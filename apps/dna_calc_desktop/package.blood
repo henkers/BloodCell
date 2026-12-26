@@ -4,10 +4,11 @@ Package {
     name: "dna_calc_desktop"
     src: "."
     entry: "dna_calc_desktop.main"
-    caps: []
+    caps: [.Env, .Fs]
     deps: [
         Dep { name: "calc_skin" }
         Dep { name: "calc_ui" }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }

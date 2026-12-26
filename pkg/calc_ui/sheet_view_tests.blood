@@ -1,0 +1,174 @@
+namespace calc_ui
+
+fn shown(v: f64, fmt: str) -> str { cell_text(.Number { v }, fmt, .System1900) }
+
+test "cell text follows Excel number formats" {
+    assert shown(1234.5, "#,##0.00") == "1,234.50"
+    assert shown(-1234.5, "#,##0.00") == "-1,234.50"
+    assert shown(1234567.0, "#,##0") == "1,234,567"
+    assert shown(0.125, "0.0%") == "12.5%"
+    assert shown(1.005, "0.00") == "1.01"
+    assert shown(0.999, "0.00") == "1.00"
+    assert shown(7.0, "000") == "007"
+    assert shown(1.5, "0.0##") == "1.5"
+    // The sign of a negative section comes from the format itself.
+    assert shown(-5.0, "0.00;(0.00)") == "(5.00)"
+    assert shown(-5.0, "0;-0") == "-5"
+    assert shown(-5.0, "#,##0 ;[Red](#,##0)") == "(5)"
+    assert shown(0.0, "0;-0;\"none\"") == "none"
+    assert shown(3.0, "\"$\"#,##0.00") == "$3.00"
+    assert shown(3.0, "[$€-407]0.00") == "€3.00"
+    assert shown(12.0, "0\" kg\"") == "12 kg"
+    assert shown(12.0, "0\" größe\"") == "12 größe"
+    assert one_line("café\nü") == "café ü"
+    assert file_name("/Users/x/Übersicht é.xlsx") == "Übersicht é.xlsx"
+}
+
+test "cell text renders dates and times" {
+    // 2024-03-05 was a Tuesday.
+    assert shown(45356.0, "yyyy-mm-dd") == "2024-03-05"
+    assert shown(45356.0, "m/d/yy") == "3/5/24"
+    assert shown(45356.0, "dddd, d mmmm yyyy") == "Tuesday, 5 March 2024"
+    assert shown(45356.75, "yyyy-mm-dd hh:mm") == "2024-03-05 18:00"
+    assert shown(0.5, "h:mm AM/PM") == "12:00 PM"
+    assert shown(0.0, "h:mm AM/PM") == "12:00 AM"
+    assert shown(0.25 + 90.0 / 86400.0, "h:mm:ss") == "6:01:30"
+    assert shown(90.0 / 86400.0, "mm:ss") == "01:30"
+    // Rounding up to midnight carries into the date.
+    assert shown(45356.999999, "yyyy-mm-dd hh:mm:ss") == "2024-03-06 00:00:00"
+    // Serial 0 of the 1904 system is Friday 1 January 1904.
+    assert cell_text(.Number { v: 0.0 }, "ddd yyyy-mm-dd", .System1904) == "Fri 1904-01-01"
+}
+
+test "unsupported formats and extreme values fall back to the plain number" {
+    assert shown(12.5, "@") == "12.5"
+    assert shown(12.5, "0.00E+00") == "12.5"
+    assert shown(0.5, "# ?/?") == "0.5"
+    assert shown(1.5, "[h]:mm") == "1.5"
+    assert shown(1500.0, "0,") == "1500"
+    assert shown(1.0e20, "General") == "1E+20"
+    assert shown(-1.5e-7, "General") == "-1.5E-07"
+    assert shown(-2.0, "yyyy-mm-dd") == "-2"
+    assert shown(1.0e300, "0.00") == "1E+300"
+    assert shown(1.0e300, "yyyy-mm-dd") == "1E+300"
+}
+
+test "numbers that do not fit lose decimals or become ###" {
+    assert fit_number(1.0 / 3.0, "0.333333333333333", true, 6u64) == "0.3333"
+    assert fit_number(123456.0, "123456", true, 4u64) == "###"
+    assert fit_number(1234.5, "1,234.50", false, 6u64) == "###"
+    assert fit_number(42.0, "42", true, 6u64) == "42"
+}
+
+fn put(mut sh: calc_doc.SheetDoc, row: u32, col: u32, move value: calc_value.CellValue, formula: str) {
+    sh.cells.push(calc_doc.CellDoc { row, col, value: move value, formula: formula.clone(), num_fmt: "General", style_idx: 0u32, origin: .Entered })
+}
+
+fn sample_book() -> Vec<u8> {
+    let doc = calc_doc.WorkbookDoc.new()
+    doc.sheets.clear()
+    let a = calc_doc.SheetDoc.new("Data", 1u32)
+    put(mut a, 1u32, 1u32, calc_value.val_text("Quantity"), "")
+    put(mut a, 2u32, 1u32, calc_value.val_num(20.0), "")
+    // A saved result that differs from what the formula gives shows that opening does not recalculate.
+    put(mut a, 3u32, 1u32, calc_value.val_num(99.0), "=A2*2")
+    put(mut a, 5u32, 2u32, calc_value.val_text("Merged"), "")
+    let b = calc_doc.SheetDoc.new("Second", 2u32)
+    put(mut b, 1u32, 1u32, calc_value.val_text("Other"), "")
+    doc.sheets.push(a)
+    doc.sheets.push(b)
+    match calc_doc.write_xlsx(doc) {
+        .Ok(bytes) => bytes
+        .Err(_) => { assert false; [] }
+    }
+}
+
+test "opening a workbook shows saved values, formulas and sheets" {
+    let s = AppState.new(.MacOs)
+    assert open_book_bytes(mut s, "/tmp/sample.xlsx", sample_book().view_of())
+    assert s.last_opened_path == "/private/tmp/sample.xlsx"
+    assert s.formula_text == "Quantity"
+    apply_msg(mut s, .SelectCell { row: 2u32, col: 0u32 })
+    assert s.formula_text == "=A2*2"
+    if s.book is .Some(book) { assert book.eng.get_value(0u32, 3u32, 1u32).to_display_str() == "99" } else { assert false }
+    apply_msg(mut s, .Recalculate)
+    if s.book is .Some(book) { assert book.eng.get_value(0u32, 3u32, 1u32).to_display_str() == "40" } else { assert false }
+
+    // The xlsx writer does not write merged ranges, so add one here.
+    s.merged.push(calc_doc.MergedRange { top: 5u32, left: 2u32, bottom: 6u32, right: 4u32 })
+    // Any cell of a merged range selects its top-left cell; Down then leaves the range.
+    apply_msg(mut s, .SelectCell { row: 5u32, col: 3u32 })
+    assert s.sel_row == 4u32 && s.sel_col == 1u32
+    assert s.formula_text == "Merged"
+    apply_msg(mut s, .MoveSelection { rows: 1i64, cols: 0i64, view_w: 800i64, view_h: 480i64 })
+    assert s.sel_row == 6u32
+
+    apply_msg(mut s, .ShowSheet { index: 1u32 })
+    assert s.formula_text == "Other"
+    apply_msg(mut s, .ShowSheet { index: 7u32 })
+    assert s.sheet == 1u32
+
+    // A bad file leaves the open workbook alone.
+    let junk: [u8] = "not a workbook"
+    assert !open_book_bytes(mut s, "/tmp/bad.xlsx", junk)
+    assert s.status_text.starts_with("Could not open bad.xlsx")
+    assert s.last_opened_path == "/private/tmp/sample.xlsx"
+    assert s.sheet == 1u32
+}
+
+test "keyboard moves keep the selection in view and stop at the sheet edges" {
+    let s = AppState.new(.MacOs)
+    let down = UiMsg.MoveSelection { rows: 1i64, cols: 0i64, view_w: 770i64, view_h: 240i64 }
+    for _ in 0u64..9u64 { apply_msg(mut s, down) }
+    assert s.scroll_y == 0i64
+    apply_msg(mut s, down)
+    assert s.sel_row == 10u32 && s.scroll_y == 24i64
+    apply_msg(mut s, .MoveSelection { rows: -100i64, cols: -5i64, view_w: 770i64, view_h: 240i64 })
+    assert s.sel_row == 0u32 && s.sel_col == 0u32 && s.scroll_y == 0i64
+    apply_msg(mut s, .MoveSelection { rows: 5_000_000i64, cols: 0i64, view_w: 770i64, view_h: 240i64 })
+    assert s.sel_row == MAX_ROWS_GRID - 1u32
+    apply_msg(mut s, .ScrollBy { dx: 0i64, dy: 9_000_000_000i64 })
+    assert s.scroll_y == s.rows.prefix_sum(MAX_ROWS_GRID - 1u32)
+}
+
+test "clicks and the wheel reach the grid in a drawn window" {
+    let sh = ui.Window.headless_with(ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {}, ui.Capabilities.from_bits(ui.CAP_UI_SCALE))
+    let text = ui.OutlineText { advance: 8.5 }
+    let s = AppState.new(.MacOs)
+    assert open_book_bytes(mut s, "/tmp/sample.xlsx", sample_book().view_of())
+    let scene = ui.Scene.open<UiMsg>(64u64, 960.0, 640.0)
+    let _ = scene.step_with(s, mut sh, text, app_draw)
+    assert sh.core.gpu.error is .None
+    let .Some(grid) = scene.rect_of(ui.key("root").child("grid")) else { assert false; return }
+    // The bars and grid exactly fill the window.
+    assert grid.w == 944.0 && grid.h == 440.0
+
+    // Third row, second column.
+    let x = grid.x + ROW_HEAD_W + 77.0 + 10.0
+    let y = grid.y + COL_HEAD_H + 48.0 + 10.0
+    {
+        scene.input_with(mut s, .Down { x, y }, app_draw, app_on)
+        scene.input_with(mut s, .Up { x, y }, app_draw, app_on)
+        assert s.sel_row == 2u32 && s.sel_col == 1u32
+        // Scrolled by two rows, the same spot is two rows further down.
+        scene.input_with(mut s, .Wheel { x, y, dy: 48.0 }, app_draw, app_on)
+        assert s.scroll_y == 48i64
+        scene.input_with(mut s, .Down { x, y }, app_draw, app_on)
+        scene.input_with(mut s, .Up { x, y }, app_draw, app_on)
+        assert s.sel_row == 4u32 && s.sel_col == 1u32
+        // Headers do not select.
+        scene.input_with(mut s, .Down { x: grid.x + 5.0, y }, app_draw, app_on)
+        scene.input_with(mut s, .Up { x: grid.x + 5.0, y }, app_draw, app_on)
+        assert s.sel_row == 4u32
+    }
+    let _ = scene.step_with(s, mut sh, text, app_draw)
+    assert sh.core.gpu.error is .None
+}
+
+test "quitting asks the window loop to stop; other messages do not" {
+    let s = AppState.new(.MacOs)
+    let none = app_on(mut s, .Recalculate, ui.Cmds.new<UiMsg>())
+    assert none.is_empty()
+    let quit = app_on(mut s, .QuitAll, ui.Cmds.new<UiMsg>())
+    assert !quit.is_empty()
+}
