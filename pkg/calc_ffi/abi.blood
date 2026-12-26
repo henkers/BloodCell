@@ -1,0 +1,348 @@
+namespace calc_ffi
+
+// Pure-Blood wire codecs and `@export("bc_ffi_*")` entrypoints backing `c/dna_handles.c`.
+// Zero `unsafe` in Blood logic except reading/writing the caller-supplied byte buffers at the boundary.
+
+priv fn read_u32_le(buf: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > buf.len { return .None }
+    let v = buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn read_i32_le(buf: [u8], mut pos: u64) -> Option<i32> {
+    let .Some(u) = read_u32_le(buf, mut pos) else { return .None }
+    .Some(u.to_i32())
+}
+
+priv fn read_f64_le(buf: [u8], mut pos: u64) -> Option<f64> {
+    if pos + 8u64 > buf.len { return .None }
+    let bits: u64 = 0u64
+    for i in 0u64..8u64 {
+        bits = bits | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    pos += 8u64
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn read_str_wire(buf: [u8], mut pos: u64) -> Option<str> {
+    let .Some(len) = read_u32_le(buf, mut pos) else { return .None }
+    let n = len.to_u64()
+    if pos + n > buf.len { return .None }
+    let s = (try std.text.from_utf8_slice(buf[pos..(pos + n)])).ok() ?? { return .None }
+    pos += n
+    .Some(s)
+}
+
+priv fn decode_value_wire(buf: [u8], mut pos: u64) -> Option<calc_value.CellValue> {
+    if pos >= buf.len { return .None }
+    let tag = buf[pos]
+    pos += 1u64
+    match tag {
+        0u8 => .Some(.Empty)
+        1u8 => {
+            let .Some(x) = read_f64_le(buf, mut pos) else { return .None }
+            .Some(calc_value.val_num(x))
+        }
+        2u8 => {
+            let .Some(s) = read_str_wire(buf, mut pos) else { return .None }
+            .Some(calc_value.val_text(s))
+        }
+        3u8 => {
+            if pos >= buf.len { return .None }
+            let b = buf[pos] != 0u8
+            pos += 1u64
+            .Some(calc_value.val_bool(b))
+        }
+        4u8 => {
+            let .Some(code) = read_i32_le(buf, mut pos) else { return .None }
+            .Some(.Error { e: calc_value.ExcelError.from_code(code) ?? .Value })
+        }
+        5u8 => {
+            let .Some(rows) = read_u32_le(buf, mut pos) else { return .None }
+            let .Some(cols) = read_u32_le(buf, mut pos) else { return .None }
+            let total = rows.to_u64() * cols.to_u64()
+            if total > calc_value.GENERATED_CELL_LIMIT { return .None }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(total)
+            for _ in 0u64..total {
+                let .Some(cv) = decode_value_wire(buf, mut pos) else { return .None }
+                cells.push(cv)
+            }
+            .Some(calc_func.make_array(rows, cols, move cells))
+        }
+        6u8 => .Some(.Missing)
+        _ => .None
+    }
+}
+
+priv fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_i32_le(mut out: std.bytes.Bytes, v: i32) {
+    push_u32_le(mut out, v.to_u32())
+}
+
+priv fn push_f64_le(mut out: std.bytes.Bytes, x: f64) {
+    let bits = x.to_bits()
+    for i in 0u64..8u64 {
+        out.push_byte(((bits >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn push_str_wire(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    push_u32_le(mut out, b.len.to_u32())
+    out.push_bytes(b)
+}
+
+priv fn encode_value_wire(mut out: std.bytes.Bytes, v: calc_value.CellValue) {
+    match v {
+        .Empty => out.push_byte(0u8)
+        .Number { v: x } => { out.push_byte(1u8); push_f64_le(mut out, x) }
+        .Text { s } => { out.push_byte(2u8); push_str_wire(mut out, s) }
+        .Bool { b } => { out.push_byte(3u8); out.push_byte(if b { 1u8 } else { 0u8 }) }
+        .Error { e } => { out.push_byte(4u8); push_i32_le(mut out, e.code()) }
+        .Array { arr } => {
+            out.push_byte(5u8)
+            push_u32_le(mut out, arr.rows)
+            push_u32_le(mut out, arr.cols)
+            for c in arr.cells { encode_value_wire(mut out, c) }
+        }
+        .Missing => out.push_byte(6u8)
+        .NotModeled { nm } => { out.push_byte(7u8); push_str_wire(mut out, "${nm.feature}: ${nm.detail}") }
+        .Ref { .. } => { out.push_byte(4u8); push_i32_le(mut out, calc_value.ExcelError.Ref.code()) }
+    }
+}
+
+priv fn encode_scalar_table(v: calc_value.CellValue) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    match v {
+        .Array { arr } => {
+            push_u32_le(mut out, arr.rows)
+            push_u32_le(mut out, arr.cols)
+            for c in arr.cells { encode_value_wire(mut out, c) }
+        }
+        other => {
+            push_u32_le(mut out, 1u32)
+            push_u32_le(mut out, 1u32)
+            encode_value_wire(mut out, other)
+        }
+    }
+    out
+}
+
+priv fn write_out_buf(src: std.bytes.Bytes, mut out_wire: [u8], mut out_len: u64) -> i32 {
+    let sv = src.view_of()
+    out_len = sv.len
+    if sv.len > out_wire.len { return -2i32 }
+    for i in 0u64..sv.len { out_wire[i] = sv[i] }
+    0i32
+}
+
+priv fn make_env(date_1904: u64, now_serial: f64, seed: u64, processor: u32) -> calc_func.FuncEnv {
+    let env = calc_func.FuncEnv.default()
+    env.date_sys = if date_1904 != 0u64 { .System1904 } else { .System1900 }
+    env.mode = match processor {
+        2u32 => .Intel
+        _ => .Amd
+    }
+    if now_serial > 0.0 {
+        env.today_serial = now_serial.floor().to_i64()
+        env.now_fraction = now_serial - now_serial.floor()
+    }
+    if seed != 0u64 { env.rng_state = seed }
+    env
+}
+
+@export("bc_ffi_eval_call")
+pub fn bc_ffi_eval_call(
+    date_1904: u64, now_serial: f64, seed: u64, processor: u32,
+    fn_utf8: [u8], args_wire: [u8],
+    mut out_wire: [u8], mut out_len: u64
+) -> i32 {
+    let fn_name = (try std.text.from_utf8_slice(fn_utf8)).ok() ?? { return 1i32 }
+    let pos: u64 = 0u64
+    let .Some(count) = read_u32_le(args_wire, mut pos) else { return 1i32 }
+    let args: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(count.to_u64())
+    for _ in 0u32..count {
+        let .Some(v) = decode_value_wire(args_wire, mut pos) else { return 1i32 }
+        args.push(v)
+    }
+    let env = make_env(date_1904, now_serial, seed, processor)
+    let res = calc_func.call_function(fn_name, args.view_of(), mut env)
+    let bytes = encode_scalar_table(res)
+    write_out_buf(bytes, mut out_wire, mut out_len)
+}
+
+@export("bc_ffi_eval_formula")
+pub fn bc_ffi_eval_formula(
+    date_1904: u64, now_serial: f64, seed: u64, processor: u32,
+    mode: u32,
+    formula_utf8: [u8], place_utf8: [u8],
+    cells_wire: [u8], names_wire: [u8], extra_utf8: [u8],
+    span_start: u32, span_len: u32,
+    mut out_wire: [u8], mut out_len: u64
+) -> i32 {
+    let formula = (try std.text.from_utf8_slice(formula_utf8)).ok() ?? { return 1i32 }
+    let place = (try std.text.from_utf8_slice(place_utf8)).ok() ?? ""
+    let extra = (try std.text.from_utf8_slice(extra_utf8)).ok() ?? ""
+    let h = calc_fml.EvalHost.new()
+    h.env = make_env(date_1904, now_serial, seed, processor)
+    if !place.is_empty() {
+        if calc_fml.parse_address(mut h, place, true) is .Some(pa) {
+            if (try calc_value.CellKey.new(pa.sheet(), pa.top(), pa.left())).ok() is .Some(pk) {
+                h.anchor = pk
+            }
+        }
+    }
+    // Load cell overrides
+    let cpos: u64 = 0u64
+    if read_u32_le(cells_wire, mut cpos) is .Some(ncells) {
+        for _ in 0u32..ncells {
+            let .Some(addr) = read_str_wire(cells_wire, mut cpos) else { return 1i32 }
+            let .Some(cnt) = read_u32_le(cells_wire, mut cpos) else { return 1i32 }
+            if calc_fml.parse_address(mut h, addr, true) is .Some(area) {
+                let sh = area.sheet().id
+                let r = area.top(); let c = area.left()
+                let cols = area.cols()
+                for i in 0u32..cnt {
+                    let .Some(cv) = decode_value_wire(cells_wire, mut cpos) else { return 1i32 }
+                    let dr = if cols > 0u32 { i / cols } else { 0u32 }
+                    let dc = if cols > 0u32 { i % cols } else { i }
+                    h.set_cell(sh, r + dr, c + dc, move cv)
+                }
+            } else {
+                for _ in 0u32..cnt { let _ = decode_value_wire(cells_wire, mut cpos) }
+            }
+        }
+    }
+    // Load named formulas
+    let npos: u64 = 0u64
+    if read_u32_le(names_wire, mut npos) is .Some(nnames) {
+        for _ in 0u32..nnames {
+            let .Some(nm) = read_str_wire(names_wire, mut npos) else { return 1i32 }
+            let .Some(tx) = read_str_wire(names_wire, mut npos) else { return 1i32 }
+            h.set_name(nm, tx)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    match mode {
+        0u32 => {
+            let ast = calc_syntax.parse_formula(formula)
+            if !ast.ok() { return 2i32 }
+            let val = calc_fml.eval_ast(mut h, ast)
+            out = encode_scalar_table(val)
+        }
+        1u32 => {
+            let val = calc_fml.eval_formula(mut h, formula)
+            let shown = calc_fml.format_shown(val, extra, h.env.date_sys)
+            push_u32_le(mut out, 1u32); push_u32_le(mut out, 1u32)
+            encode_value_wire(mut out, calc_value.val_text(shown))
+        }
+        2u32 => {
+            let ast = calc_syntax.parse_formula(formula)
+            push_u32_le(mut out, ast.problems.len().to_u32())
+            push_u32_le(mut out, 3u32)
+            for p in ast.problems {
+                encode_value_wire(mut out, calc_value.val_num(p.start.to_f64()))
+                encode_value_wire(mut out, calc_value.val_num(p.len.to_f64()))
+                encode_value_wire(mut out, calc_value.val_text(p.message))
+            }
+        }
+        3u32 => {
+            let steps = calc_fml.formula_steps(mut h, formula)
+            push_u32_le(mut out, steps.len().to_u32())
+            push_u32_le(mut out, 4u32)
+            for st in steps {
+                encode_value_wire(mut out, calc_value.val_num(st.start.to_f64()))
+                encode_value_wire(mut out, calc_value.val_num(st.len.to_f64()))
+                encode_value_wire(mut out, calc_value.val_num(st.depth.to_f64()))
+                encode_value_wire(mut out, st.value)
+            }
+        }
+        4u32 => {
+            let part = calc_fml.formula_part(mut h, formula, span_start.to_u64(), span_len.to_u64())
+            out = encode_scalar_table(part)
+        }
+        5u32 => {
+            let reads = calc_fml.formula_reads(mut h, formula)
+            push_u32_le(mut out, reads.len().to_u32())
+            push_u32_le(mut out, 1u32)
+            for rd in reads { encode_value_wire(mut out, calc_value.val_text(rd)) }
+        }
+        _ => return 1i32
+    }
+    write_out_buf(out, mut out_wire, mut out_len)
+}
+
+@export("bc_ffi_editor_op")
+pub fn bc_ffi_editor_op(
+    op: u32, text_utf8: [u8], caret: u32,
+    mut out_wire: [u8], mut out_len: u64
+) -> i32 {
+    let text = (try std.text.from_utf8_slice(text_utf8)).ok() ?? ""
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    match op {
+        0u32 => {
+            let fns = calc_func.implemented_functions()
+            push_u32_le(mut out, fns.len().to_u32())
+            push_u32_le(mut out, 7u32)
+            for nm in fns {
+                encode_value_wire(mut out, calc_value.val_text(nm))
+                encode_value_wire(mut out, calc_value.val_text("${nm}(...)"))
+                encode_value_wire(mut out, calc_value.val_text("Excel worksheet function ${nm}"))
+                encode_value_wire(mut out, calc_value.val_num(0.0))
+                encode_value_wire(mut out, calc_value.val_num(255.0))
+                encode_value_wire(mut out, calc_value.val_bool(calc_func.is_volatile(nm)))
+                encode_value_wire(mut out, calc_value.val_bool(true))
+            }
+        }
+        1u32 => {
+            let h = calc_fml.EvalHost.new()
+            let items = calc_fml.complete(h, text, caret.to_u64())
+            push_u32_le(mut out, items.len().to_u32())
+            push_u32_le(mut out, 5u32)
+            for it in items {
+                encode_value_wire(mut out, calc_value.val_text(it.label))
+                encode_value_wire(mut out, calc_value.val_text(it.kind))
+                encode_value_wire(mut out, calc_value.val_text(it.description))
+                encode_value_wire(mut out, calc_value.val_num(it.start.to_f64()))
+                encode_value_wire(mut out, calc_value.val_num(it.len.to_f64()))
+            }
+        }
+        2u32 => {
+            if calc_fml.call_at(text, caret.to_u64()) is .Some(ct) {
+                push_u32_le(mut out, 1u32); push_u32_le(mut out, 4u32)
+                encode_value_wire(mut out, calc_value.val_text(ct.name))
+                encode_value_wire(mut out, calc_value.val_text(ct.signature))
+                encode_value_wire(mut out, calc_value.val_text(ct.description))
+                encode_value_wire(mut out, calc_value.val_num(ct.arg_index.to_f64()))
+            } else {
+                push_u32_le(mut out, 0u32); push_u32_le(mut out, 4u32)
+            }
+        }
+        3u32 => {
+            let spans = calc_syntax.highlight(text)
+            push_u32_le(mut out, spans.len().to_u32())
+            push_u32_le(mut out, 3u32)
+            for sp in spans {
+                let role_s = sp.role.name()
+                encode_value_wire(mut out, calc_value.val_num(sp.start.to_f64()))
+                encode_value_wire(mut out, calc_value.val_num(sp.len.to_f64()))
+                encode_value_wire(mut out, calc_value.val_text(role_s))
+            }
+        }
+        4u32 => {
+            push_u32_le(mut out, 0u32); push_u32_le(mut out, 4u32)
+        }
+        _ => return 1i32
+    }
+    write_out_buf(out, mut out_wire, mut out_len)
+}

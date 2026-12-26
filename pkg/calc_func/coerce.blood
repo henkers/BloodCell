@@ -1,0 +1,455 @@
+namespace calc_func
+
+// Shared evaluation environment, Excel coercions, wildcard/criteria matching,
+// matrix helpers, and Review C-18/C-20 pre-materialization cell-limit guards.
+
+pub struct FuncEnv {
+    pub mode: calc_value.NumericMode
+    pub date_sys: calc_value.DateSystem
+    pub today_serial: i64
+    pub now_fraction: f64
+    pub rng_state: u64
+    pub volatile_hit: bool
+}
+
+pub fn FuncEnv.default() -> FuncEnv {
+    FuncEnv {
+        mode: .Amd,
+        date_sys: .System1900,
+        today_serial: 46382i64, // 2026-12-26 default when host clock not injected
+        now_fraction: 0.0,
+        rng_state: 0x9E37_79B9_7F4A_7C15u64,
+        volatile_hit: false,
+    }
+}
+
+pub fn FuncEnv.next_rand(mut env: FuncEnv) -> f64 {
+    env.volatile_hit = true
+    // xorshift64* for deterministic reproducible seeded simulation (host seeds from CSPRNG when desired)
+    let x = env.rng_state
+    if x == 0u64 { x = 0x9E37_79B9_7F4A_7C15u64 }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    env.rng_state = x
+    let r = x * 2685821657736338717u64
+    (r >> 11u64).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// Review C-18/C-20 checked cell count guard before allocating any dynamic array.
+pub fn checked_array_cells(rows: u64, cols: u64) -> Result<u64, calc_value.ExcelError> {
+    if rows == 0u64 || cols == 0u64 { return .Err(.Calc) }
+    if rows > calc_value.MAX_ROWS.to_u64() || cols > calc_value.MAX_COLUMNS.to_u64() {
+        return .Err(.Calc)
+    }
+    let total = rows * cols
+    if total > calc_value.GENERATED_CELL_LIMIT { return .Err(.Calc) }
+    .Ok(total)
+}
+
+pub fn first_scalar(v: calc_value.CellValue) -> calc_value.CellValue {
+    match v {
+        .Array { arr } => {
+            if arr.cells.len() == 0u64 { .Error { e: .Value } } else { arr.cells[0u64].clone() }
+        }
+        other => other.clone()
+    }
+}
+
+/// Parses an Excel numeric string (leading/trailing spaces, optional sign, decimal, exponent, %).
+pub fn parse_excel_number_str(s: str) -> Option<f64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    let b: [u8] = trimmed
+    let n = b.len
+    let pct = false
+    if b[n - 1u64] == 37u8 {
+        pct = true
+        n -= 1u64
+    }
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let saw_digit = false
+    if b[i] == 43u8 || b[i] == 45u8 { i += 1u64 }
+    while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+        saw_digit = true
+        i += 1u64
+    }
+    if i < n && b[i] == 46u8 {
+        i += 1u64
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+            saw_digit = true
+            i += 1u64
+        }
+    }
+    if !saw_digit { return .None }
+    if i < n && (b[i] == 69u8 || b[i] == 101u8) {
+        i += 1u64
+        if i < n && (b[i] == 43u8 || b[i] == 45u8) { i += 1u64 }
+        let exp_digit = false
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+            exp_digit = true
+            i += 1u64
+        }
+        if !exp_digit { return .None }
+    }
+    if i != n { return .None }
+    let core = std.bytes.Bytes.with_capacity(n)
+    core.push_bytes(b[0u64..n])
+    let cs = (try core.to_str()).ok() ?? { return .None }
+    let parsed = std.num.parse_f64(cs) catch { _ => return .None }
+    if !parsed.is_finite() { return .None }
+    let out = if pct { parsed / 100.0 } else { parsed }
+    if out.is_finite() { .Some(calc_value.normalize_zero(out)) } else { .None }
+}
+
+/// Scalar coercion to Excel number (error propagates; Empty -> 0; Bool -> 1/0; numeric Text parses).
+pub fn to_num(v: calc_value.CellValue) -> Result<f64, calc_value.ExcelError> {
+    let sc = first_scalar(v)
+    match sc {
+        .Empty | .Missing => .Ok(0.0)
+        .Number { v: x } => if x.is_finite() { .Ok(calc_value.normalize_zero(x)) } else { .Err(.Num) }
+        .Bool { b } => .Ok(if b { 1.0 } else { 0.0 })
+        .Text { s } => {
+            if parse_excel_number_str(s) is .Some(x) {
+                .Ok(x)
+            } else {
+                .Err(.Value)
+            }
+        }
+        .Error { e } => .Err(e)
+        .NotModeled { .. } => .Err(.Value)
+        _ => .Err(.Value)
+    }
+}
+
+/// Truncate coerced numeric argument to i64 with range check.
+pub fn to_int(v: calc_value.CellValue) -> Result<i64, calc_value.ExcelError> {
+    let x = to_num(v)?
+    let t = x.trunc()
+    if t < -9.0e15 || t > 9.0e15 { return .Err(.Num) }
+    .Ok(t.to_i64())
+}
+
+/// Scalar coercion to Excel bool.
+pub fn to_bool(v: calc_value.CellValue) -> Result<bool, calc_value.ExcelError> {
+    let sc = first_scalar(v)
+    match sc {
+        .Empty | .Missing => .Ok(false)
+        .Bool { b } => .Ok(b)
+        .Number { v: x } => .Ok(x != 0.0)
+        .Text { s } => {
+            if calc_value.ascii_eq_ci(s, "TRUE") { .Ok(true) }
+            else if calc_value.ascii_eq_ci(s, "FALSE") { .Ok(false) }
+            else { .Err(.Value) }
+        }
+        .Error { e } => .Err(e)
+        _ => .Err(.Value)
+    }
+}
+
+/// Scalar coercion to Excel text.
+pub fn to_text(v: calc_value.CellValue) -> Result<str, calc_value.ExcelError> {
+    let sc = first_scalar(v)
+    match sc {
+        .Empty | .Missing => .Ok("")
+        .Text { s } => .Ok(s.clone())
+        .Number { v: x } => .Ok(calc_value.format_excel_number(x))
+        .Bool { b } => .Ok(if b { "TRUE" } else { "FALSE" })
+        .Error { e } => .Err(e)
+        _ => .Err(.Value)
+    }
+}
+
+/// Returns the dimensions `(rows, cols)` of a value viewed as a 2D array.
+pub fn matrix_dims(v: calc_value.CellValue) -> (u32, u32) {
+    match v {
+        .Array { arr } => (arr.rows, arr.cols)
+        _ => (1u32, 1u32)
+    }
+}
+
+pub fn matrix_get(v: calc_value.CellValue, r: u32, c: u32) -> calc_value.CellValue {
+    match v {
+        .Array { arr } => arr.get_cloned(r, c) ?? .Error { e: .NA }
+        other => other.clone()
+    }
+}
+
+/// Converts any value into a flat list of row-major CellValues.
+pub fn flatten_values(v: calc_value.CellValue) -> Vec<calc_value.CellValue> {
+    let out: Vec<calc_value.CellValue> = []
+    match v {
+        .Array { arr } => {
+            for cell in arr.cells { out.push(cell.clone()) }
+        }
+        other => out.push(other.clone())
+    }
+    out
+}
+
+/// Collects numeric values across arguments (Excel SUM/AVERAGE/etc. rule):
+/// - Direct scalar args coerce text/bool to number (errors propagate).
+/// - Inside array args, text/bool/empty cells are ignored (errors propagate).
+pub fn collect_numbers(args: [calc_value.CellValue], include_text_bool_as_zero: bool) -> Result<Vec<f64>, calc_value.ExcelError> {
+    let out: Vec<f64> = []
+    for arg in args {
+        match arg {
+            .Array { arr } => {
+                for cell in arr.cells {
+                    match cell {
+                        .Number { v } => out.push(v)
+                        .Error { e } => return .Err(e)
+                        .Bool { b } => if include_text_bool_as_zero { out.push(if b { 1.0 } else { 0.0 }) }
+                        .Text { .. } => if include_text_bool_as_zero { out.push(0.0) }
+                        _ => {}
+                    }
+                }
+            }
+            .Empty | .Missing => {}
+            .Error { e } => return .Err(e)
+            other => out.push(to_num(other)?)
+        }
+    }
+    .Ok(out)
+}
+
+/// Collects numeric values from a single array/scalar, ignoring text/bool/empty (used by MEDIAN, STDEV, etc.).
+pub fn collect_range_numbers(arg: calc_value.CellValue, a_variant: bool) -> Result<Vec<f64>, calc_value.ExcelError> {
+    let out: Vec<f64> = []
+    match arg {
+        .Array { arr } => {
+            for cell in arr.cells {
+                match cell {
+                    .Number { v } => out.push(v)
+                    .Error { e } => return .Err(e)
+                    .Bool { b } => if a_variant { out.push(if b { 1.0 } else { 0.0 }) }
+                    .Text { .. } => if a_variant { out.push(0.0) }
+                    _ => {}
+                }
+            }
+        }
+        .Empty | .Missing => {}
+        .Error { e } => return .Err(e)
+        other => out.push(to_num(other)?)
+    }
+    .Ok(out)
+}
+
+pub fn make_array(rows: u32, cols: u32, move cells: Vec<calc_value.CellValue>) -> calc_value.CellValue {
+    match try calc_value.CalcArray.new(rows, cols, move cells) {
+        .Ok(arr) => .Array { arr }
+        .Err(_) => .Error { e: .Calc }
+    }
+}
+
+pub fn make_f64_array(rows: u32, cols: u32, vals: [f64]) -> calc_value.CellValue {
+    let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(vals.len)
+    for x in vals { cells.push(calc_value.val_num(x)) }
+    make_array(rows, cols, move cells)
+}
+
+/// Sorts a `Vec<f64>` in ascending order (iterative bottom-up merge sort / quicksort fallback).
+pub fn sort_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let buf: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n { buf.push(0.0) }
+    let width: u64 = 1u64
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + width * 2u64 < n { lo + width * 2u64 } else { n }
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                if xs[i] <= xs[j] { buf[k] = xs[i]; i += 1u64 }
+                else { buf[k] = xs[j]; j += 1u64 }
+                k += 1u64
+            }
+            while i < mid { buf[k] = xs[i]; i += 1u64; k += 1u64 }
+            while j < hi { buf[k] = xs[j]; j += 1u64; k += 1u64 }
+            lo += width * 2u64
+        }
+        for idx in 0u64..n { xs[idx] = buf[idx] }
+        width = width * 2u64
+    }
+}
+
+/// Excel case-insensitive wildcard match (`*` = any sequence, `?` = single code unit, `~` = escape).
+pub fn wildcard_match_ci(pattern: str, text: str) -> bool {
+    let p_cps = decode_folded_cps(pattern)
+    let t_cps = decode_folded_cps(text)
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+    while ti < t_cps.len() {
+        if pi < p_cps.len() && p_cps[pi] == 42u32 { // '*'
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1u64
+        } else if pi < p_cps.len() && p_cps[pi] == 63u32 { // '?'
+            pi += 1u64
+            ti += 1u64
+        } else if pi < p_cps.len() && p_cps[pi] == 126u32 && pi + 1u64 < p_cps.len() { // '~' escape
+            if p_cps[pi + 1u64] == t_cps[ti] {
+                pi += 2u64
+                ti += 1u64
+            } else if star_pi is .Some(sp) {
+                star_ti += 1u64
+                ti = star_ti
+                pi = sp + 1u64
+            } else {
+                return false
+            }
+        } else if pi < p_cps.len() && p_cps[pi] == t_cps[ti] {
+            pi += 1u64
+            ti += 1u64
+        } else if star_pi is .Some(sp) {
+            star_ti += 1u64
+            ti = star_ti
+            pi = sp + 1u64
+        } else {
+            return false
+        }
+    }
+    while pi < p_cps.len() && p_cps[pi] == 42u32 { pi += 1u64 }
+    pi == p_cps.len()
+}
+
+pub fn decode_folded_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(s.len())
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let d = std.text.decode_char(s, i)
+        out.push(calc_value.simple_fold_cp(d.c))
+        i += d.len
+    }
+    out
+}
+
+/// Evaluates an Excel criteria expression (`">5"`, `"<=10"`, `"<>foo"`, `"a*b"`, `42`, `TRUE`, `""`).
+pub fn criteria_matches(cell: calc_value.CellValue, crit: calc_value.CellValue) -> bool {
+    match crit {
+        .Empty | .Missing => cell is .Empty
+        .Error { e: ce } => if cell is .Error { e } { e == ce } else { false }
+        .Bool { b: cb } => if cell is .Bool { b } { b == cb } else { false }
+        .Number { v: cn } => match cell {
+            .Number { v } => v == cn
+            .Text { s } => if parse_excel_number_str(s) is .Some(pv) { pv == cn } else { false }
+            _ => false
+        }
+        .Text { s: raw } => {
+            let b: [u8] = raw
+            if b.len == 0u64 {
+                return match cell { .Empty => true, .Text { s } => s.is_empty(), _ => false }
+            }
+            let op: u8 = 0u8 // 0=eq, 1=ne, 2=lt, 3=le, 4=gt, 5=ge
+            let start: u64 = 0u64
+            if b[0u64] == 60u8 { // '<'
+                if b.len >= 2u64 && b[1u64] == 62u8 { op = 1u8; start = 2u64 }
+                else if b.len >= 2u64 && b[1u64] == 61u8 { op = 3u8; start = 2u64 }
+                else { op = 2u8; start = 1u64 }
+            } else if b[0u64] == 62u8 { // '>'
+                if b.len >= 2u64 && b[1u64] == 61u8 { op = 5u8; start = 2u64 }
+                else { op = 4u8; start = 1u64 }
+            } else if b[0u64] == 61u8 { // '='
+                op = 0u8; start = 1u64
+            }
+            let rhs_bytes = std.bytes.Bytes.with_capacity(b.len - start)
+            rhs_bytes.push_bytes(b[start..b.len])
+            let rhs = (try rhs_bytes.to_str()).ok() ?? ""
+            if start > 0u64 && rhs.is_empty() {
+                let is_empty = cell is .Empty
+                return if op == 0u8 { is_empty } else if op == 1u8 { !is_empty } else { false }
+            }
+            // Numeric criteria comparison if rhs parses as number
+            if parse_excel_number_str(rhs) is .Some(rv) {
+                if op == 0u8 || op == 1u8 {
+                    let eq = match cell {
+                        .Number { v } => v == rv
+                        .Text { s } => if parse_excel_number_str(s) is .Some(pv) { pv == rv } else { false }
+                        _ => false
+                    }
+                    return if op == 0u8 { eq } else { !eq }
+                }
+                if cell is .Number { v } {
+                    return match op {
+                        2u8 => v < rv
+                        3u8 => v <= rv
+                        4u8 => v > rv
+                        5u8 => v >= rv
+                        _ => false
+                    }
+                }
+                return false
+            }
+            // Boolean literal inside operator string
+            if calc_value.ascii_eq_ci(rhs, "TRUE") || calc_value.ascii_eq_ci(rhs, "FALSE") {
+                let rb = calc_value.ascii_eq_ci(rhs, "TRUE")
+                if cell is .Bool { b: cb } {
+                    return match op {
+                        0u8 => cb == rb
+                        1u8 => cb != rb
+                        2u8 => !cb && rb
+                        3u8 => !cb || rb
+                        4u8 => cb && !rb
+                        5u8 => cb || !rb
+                        _ => false
+                    }
+                }
+                return op == 1u8
+            }
+            // Text / wildcard criteria
+            match cell {
+                .Text { s } => {
+                    if op == 0u8 { return wildcard_match_ci(rhs, s) }
+                    if op == 1u8 { return !wildcard_match_ci(rhs, s) }
+                    let ord = calc_value.excel_cmp_ci(s, rhs)
+                    match op {
+                        2u8 => ord is .Less
+                        3u8 => ord is .Less | .Equal
+                        4u8 => ord is .Greater
+                        5u8 => ord is .Greater | .Equal
+                        _ => false
+                    }
+                }
+                _ => op == 1u8
+            }
+        }
+        _ => false
+    }
+}
+
+/// Checks if a criteria string contains unescaped wildcard characters (`*` or `?`).
+pub fn has_wildcard(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 126u8 { i += 2u64; continue }
+        if b[i] == 42u8 || b[i] == 63u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Removes `~` wildcard escapes from a pattern string.
+pub fn unescape_wildcard(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 126u8 && i + 1u64 < b.len {
+            out.push_byte(b[i + 1u64])
+            i += 2u64
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}

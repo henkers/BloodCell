@@ -1,0 +1,286 @@
+namespace calc_doc
+
+// Bounded pure-Blood `.xlsb` (BIFF12) reader over `pkg/zip`.
+// Enforces uniform VBA detection (`xl/vbaProject.bin`, Review C-01),
+// `EncryptionInfo` `spinCount` cap (Review C-15), and record-length bounds.
+
+fn read_varint_u32(b: [u8], pos: u64, max_bytes: u64) -> Option<(u32, u64)> {
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    let cur = pos
+    for _ in 0u64..max_bytes {
+        if cur >= b.len { return .None }
+        let byte = b[cur]
+        cur += 1u64
+        val = val | ((byte & 0x7Fu8).to_u32() << shift)
+        if (byte & 0x80u8) == 0u8 {
+            return .Some((val, cur))
+        }
+        shift += 7u32
+    }
+    .None
+}
+
+fn read_biff12_record(b: [u8], pos: u64) -> Option<(u32, u64, u64, u64)> {
+    if pos >= b.len { return .None }
+    let id: u32 = 0u32
+    let cur = pos
+    let b0 = b[cur]
+    cur += 1u64
+    if (b0 & 0x80u8) == 0u8 {
+        id = b0.to_u32()
+    } else {
+        if cur >= b.len { return .None }
+        let b1 = b[cur]
+        cur += 1u64
+        id = (b0 & 0x7Fu8).to_u32() | (b1.to_u32() << 7u32)
+    }
+    let .Some((rec_len, data_start)) = read_varint_u32(b, cur, 4u64) else { return .None }
+    let data_end = data_start + rec_len.to_u64()
+    if data_end > b.len { return .None }
+    .Some((id, data_start, data_end, data_end))
+}
+
+fn read_xl_wide_str(b: [u8], off: u64, end: u64) -> Option<(str, u64)> {
+    let .Some(cch) = read_u32_le(b, off) else { return .None }
+    let byte_len = cch.to_u64() * 2u64
+    let s_start = off + 4u64
+    if s_start + byte_len > end { return .None }
+    .Some((decode_utf16_le(b[s_start..(s_start + byte_len)]), s_start + byte_len))
+}
+
+fn parse_xlsb_sst(b: [u8], max_strings: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let .Some((rid, lo, hi, next)) = read_biff12_record(b, pos) else { break }
+        pos = next
+        // BrtSSTItem = 0x0013: 1-byte flags + XLWideString
+        if rid == 0x0013u32 && lo + 5u64 <= hi && out.len() < max_strings {
+            if read_xl_wide_str(b, lo + 1u64, hi) is .Some((s, _)) {
+                out.push(s)
+            } else {
+                out.push("")
+            }
+        }
+    }
+    out
+}
+
+fn biff12_error_value(code: u8) -> calc_value.ExcelError {
+    match code {
+        0x00u8 => .Null
+        0x07u8 => .Div0
+        0x0Fu8 => .Value
+        0x17u8 => .Ref
+        0x1Du8 => .Name
+        0x24u8 => .Num
+        0x2Au8 => .NA
+        0x2Bu8 => .GettingData
+        _ => .Value
+    }
+}
+
+fn parse_xlsb_sheet(b: [u8], sst: [str], mut sh: SheetDoc, budgets: calc_security.LoadBudgets) -> Result<bool, DocError> {
+    let cur_row: u32 = 0u32
+    let pos: u64 = 0u64
+    let cell_count: u64 = 0u64
+    while pos < b.len {
+        let .Some((rid, lo, hi, next)) = read_biff12_record(b, pos) else { break }
+        pos = next
+        if rid == 0x0000u32 && lo + 4u64 <= hi {
+            // BrtRowHdr: rw (4 bytes)
+            let raw_row = read_u32_le(b, lo) ?? 0u32
+            if raw_row >= budgets.max_drawing_row { return .Err(.BudgetExceeded) }
+            cur_row = raw_row + 1u32
+            continue
+        }
+        // BrtMergeCell = 0x00B0: rwFirst, rwLast, colFirst, colLast (4 x u32)
+        if rid == 0x00B0u32 {
+            if lo + 16u64 <= hi {
+                let raw_r1 = read_u32_le(b, lo) ?? 0u32
+                let raw_r2 = read_u32_le(b, lo + 4u64) ?? 0u32
+                let raw_c1 = read_u32_le(b, lo + 8u64) ?? 0u32
+                let raw_c2 = read_u32_le(b, lo + 12u64) ?? 0u32
+                if raw_r1 >= budgets.max_drawing_row || raw_r2 >= budgets.max_drawing_row || raw_c1 >= budgets.max_drawing_col || raw_c2 >= budgets.max_drawing_col {
+                    return .Err(.BudgetExceeded)
+                }
+                sh.merged.push(MergedRange { top: raw_r1 + 1u32, left: raw_c1 + 1u32, bottom: raw_r2 + 1u32, right: raw_c2 + 1u32 })
+            }
+            continue
+        }
+        // Only cell records share the 8-byte Cell header: col (u32), styleRef (u24) + flags (u8).
+        if rid < 0x0002u32 || rid > 0x000Bu32 || lo + 8u64 > hi { continue }
+        let raw_col = read_u32_le(b, lo) ?? 0u32
+        if raw_col >= budgets.max_drawing_col { return .Err(.BudgetExceeded) }
+        let col = raw_col + 1u32
+        let style_idx = (read_u32_le(b, lo + 4u64) ?? 0u32) & 0x00FFFFFFu32
+        match rid {
+            // BrtCellRk = 0x0002: + rk (4 bytes)
+            0x0002u32 => {
+                if lo + 12u64 <= hi {
+                    let v = decode_rk(read_u32_le(b, lo + 8u64) ?? 0u32)
+                    sh.cells.push(CellDoc { row: cur_row, col, value: .Number { v }, formula: "", num_fmt: "General", style_idx, origin: .Entered })
+                    cell_count += 1u64
+                }
+            }
+            // BrtCellError = 0x0003: + bErr (1 byte)
+            0x0003u32 => {
+                if lo + 9u64 <= hi {
+                    let e = biff12_error_value(b[lo + 8u64])
+                    sh.cells.push(CellDoc { row: cur_row, col, value: calc_value.CellValue.Error { e }, formula: "", num_fmt: "General", style_idx, origin: .Entered })
+                    cell_count += 1u64
+                }
+            }
+            // BrtCellBool = 0x0004: + fBool (1 byte)
+            0x0004u32 => {
+                if lo + 9u64 <= hi {
+                    let bv = b[lo + 8u64] != 0u8
+                    sh.cells.push(CellDoc { row: cur_row, col, value: .Bool { b: bv }, formula: "", num_fmt: "General", style_idx, origin: .Entered })
+                    cell_count += 1u64
+                }
+            }
+            // BrtCellReal = 0x0005: + f64 (8 bytes)
+            0x0005u32 => {
+                if lo + 16u64 <= hi {
+                    let v = read_f64_le(b, lo + 8u64) ?? 0.0
+                    sh.cells.push(CellDoc { row: cur_row, col, value: .Number { v }, formula: "", num_fmt: "General", style_idx, origin: .Entered })
+                    cell_count += 1u64
+                }
+            }
+            // BrtCellSt = 0x0006: + XLWideString
+            0x0006u32 => {
+                if read_xl_wide_str(b, lo + 8u64, hi) is .Some((s, _)) {
+                    sh.cells.push(CellDoc { row: cur_row, col, value: .Text { s }, formula: "", num_fmt: "General", style_idx, origin: .Entered })
+                    cell_count += 1u64
+                }
+            }
+            // BrtCellIsst = 0x0007: + isst (u32)
+            0x0007u32 => {
+                if lo + 12u64 <= hi {
+                    let idx = (read_u32_le(b, lo + 8u64) ?? 0u32).to_u64()
+                    let s = if idx < sst.len { sst[idx].clone() } else { "" }
+                    sh.cells.push(CellDoc { row: cur_row, col, value: .Text { s }, formula: "", num_fmt: "General", style_idx, origin: .Entered })
+                    cell_count += 1u64
+                }
+            }
+            // BrtFmlaString = 0x0008 (cached string)
+            0x0008u32 => {
+                if read_xl_wide_str(b, lo + 8u64, hi) is .Some((s, _)) {
+                    sh.cells.push(CellDoc { row: cur_row, col, value: .Text { s }, formula: "", num_fmt: "General", style_idx, origin: .FromFile })
+                    cell_count += 1u64
+                }
+            }
+            // BrtFmlaNum = 0x0009 (cached f64)
+            0x0009u32 => {
+                if lo + 16u64 <= hi {
+                    let v = read_f64_le(b, lo + 8u64) ?? 0.0
+                    sh.cells.push(CellDoc { row: cur_row, col, value: .Number { v }, formula: "", num_fmt: "General", style_idx, origin: .FromFile })
+                    cell_count += 1u64
+                }
+            }
+            // BrtFmlaBool = 0x000A (cached bool)
+            0x000Au32 => {
+                if lo + 9u64 <= hi {
+                    let bv = b[lo + 8u64] != 0u8
+                    sh.cells.push(CellDoc { row: cur_row, col, value: .Bool { b: bv }, formula: "", num_fmt: "General", style_idx, origin: .FromFile })
+                    cell_count += 1u64
+                }
+            }
+            // BrtFmlaError = 0x000B (cached err)
+            0x000Bu32 => {
+                if lo + 9u64 <= hi {
+                    let e = biff12_error_value(b[lo + 8u64])
+                    sh.cells.push(CellDoc { row: cur_row, col, value: calc_value.CellValue.Error { e }, formula: "", num_fmt: "General", style_idx, origin: .FromFile })
+                    cell_count += 1u64
+                }
+            }
+            _ => {}
+        }
+        if cell_count > 5_000_000u64 { return .Err(.BudgetExceeded) }
+    }
+    .Ok(true)
+}
+
+/// Reads an `.xlsb` BIFF12 package with centralized security budgets and uniform VBA detection.
+pub fn read_xlsb_bytes(data: [u8], budgets: calc_security.LoadBudgets) -> Result<WorkbookDoc, DocError> {
+    if data.len > budgets.max_archive_bytes { return .Err(.BudgetExceeded) }
+    if data.len >= 8u64 && data[0u64] == 0xD0u8 && data[1u64] == 0xCFu8 {
+        let cfb = CfbArchive.parse(data, budgets)?
+        if cfb.read_stream("EncryptionInfo", budgets) is .Ok(info) {
+            let spins = inspect_encryption_info(info.view_of(), budgets)?
+            let doc = WorkbookDoc.new()
+            doc.format_tag = "xlsb"
+            doc.encrypted = true
+            doc.spin_count = spins
+            return .Ok(doc)
+        }
+        return .Err(.UnsupportedFormat)
+    }
+    let opts = zip_opts_from(budgets)
+    let arch = (try zip.Archive.from_bytes_with(data, opts)).ok() ?? { return .Err(.ZipFailed) }
+    let doc = WorkbookDoc.new()
+    doc.format_tag = "xlsb"
+    doc.sheets = []
+
+    if opt_bytes(arch, "EncryptionInfo", opts) is .Some(enc) {
+        doc.encrypted = true
+        doc.spin_count = inspect_encryption_info(enc.view_of(), budgets)?
+    }
+
+    // Uniform VBA payload detection across XLSB (Review C-01).
+    if opt_bytes(arch, "xl/vbaProject.bin", opts) is .Some(vb) {
+        doc.vba.has_vba = true
+        doc.vba.raw_bin = vb
+    }
+
+    let wb_bin = opt_bytes(arch, "xl/workbook.bin", opts) ?? { return .Err(.Malformed) }
+    let rels = if opt_bytes(arch, "xl/_rels/workbook.bin.rels", opts) is .Some(rb) {
+        parse_rels(rb.view_of())
+    } else {
+        Map.new<str, str>()
+    }
+    let sst = if opt_bytes(arch, "xl/sharedStrings.bin", opts) is .Some(sb) {
+        parse_xlsb_sst(sb.view_of(), 2_000_000u64)
+    } else {
+        []
+    }
+
+    // Parse BrtWbProp (0x0099) for date1904 and BrtBundleSh (0x009C) for sheet list.
+    let pos: u64 = 0u64
+    let sheet_idx: u32 = 1u32
+    while pos < wb_bin.len() {
+        let .Some((rid, lo, hi, next)) = read_biff12_record(wb_bin.view_of(), pos) else { break }
+        pos = next
+        if rid == 0x0099u32 && lo + 4u64 <= hi {
+            let flags = read_u32_le(wb_bin.view_of(), lo) ?? 0u32
+            if (flags & 0x01u32) != 0u32 {
+                doc.date_sys = .System1904
+            }
+        } else if rid == 0x009Cu32 && lo + 8u64 <= hi {
+            // BrtBundleSh: hsState (u32), iTabID (u32), strRelID (XLWideString), strName (XLWideString)
+            let tab_id = read_u32_le(wb_bin.view_of(), lo + 4u64) ?? sheet_idx
+            let rel_id = ""
+            let name = "Sheet${sheet_idx}"
+            if read_xl_wide_str(wb_bin.view_of(), lo + 8u64, hi) is .Some((rid_s, after_rel)) {
+                rel_id = rid_s
+                if read_xl_wide_str(wb_bin.view_of(), after_rel, hi) is .Some((nm_s, _)) {
+                    name = nm_s
+                }
+            }
+            let sh = SheetDoc.new(name, tab_id)
+            let target = rels.get_cloned(rel_id) ?? "worksheets/sheet${sheet_idx}.bin"
+            let part = normalize_zip_part("xl", target)?
+            if opt_bytes(arch, part, opts) is .Some(sh_bin) {
+                let _ = parse_xlsb_sheet(sh_bin.view_of(), sst.view_of(), mut sh, budgets)?
+            }
+            doc.sheets.push(sh)
+            sheet_idx += 1u32
+        }
+    }
+    if doc.sheets.len() == 0u64 {
+        doc.sheets.push(SheetDoc.new("Sheet1", 1u32))
+    }
+    doc.warnings.push("xlsb-ptg-formulas-deferred")
+    .Ok(doc)
+}

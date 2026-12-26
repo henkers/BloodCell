@@ -1,0 +1,70 @@
+namespace calc_ffi
+
+// Thin `@export("dna_*")` symbol wrappers exposing the exact `dnacalc_functions.h` and
+// `dnacalc_formulas.h` C ABI through Blood's strict cdylib version script.
+// Every pointer uses `Option<std.ffi.Ptr<u8>>` so C `NULL` never traps on entry —
+// `c/dna_handles.c` validates NULL -> `DNA_BAD_ARGUMENT` and checks `owner_thread` -> `DNA_WRONG_THREAD`.
+
+extern service DnaCBridge {
+    fn version() -> u32 = "bc_c_dna_version"
+    fn length(text: Option<std.ffi.Ptr<u8>>) -> std.ffi.CSize = "bc_c_dna_length"
+    fn copy(to: Option<std.ffi.Ptr<u8>>, from: Option<std.ffi.Ptr<u8>>, size: std.ffi.CSize) = "bc_c_dna_copy"
+    fn from_utf8(from: Option<std.ffi.Ptr<u8>>, to: Option<std.ffi.Ptr<u8>>, room: std.ffi.CSize, length: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_from_utf8"
+    fn to_utf8(from: Option<std.ffi.Ptr<u8>>, units: std.ffi.CSize, to: Option<std.ffi.Ptr<u8>>, room: std.ffi.CSize, length: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_to_utf8"
+    fn engine_new(settings: Option<std.ffi.Ptr<u8>>, engine: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_engine_new"
+    fn engine_free(engine: Option<std.ffi.Ptr<u8>>) = "bc_c_dna_engine_free"
+    fn processor(engine: Option<std.ffi.Ptr<u8>>) -> u32 = "bc_c_dna_processor"
+    fn last_error(engine: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "bc_c_dna_last_error"
+    fn free_tbl(answer: Option<std.ffi.Ptr<u8>>) = "bc_c_dna_free"
+    fn call(engine: Option<std.ffi.Ptr<u8>>, function: Option<std.ffi.Ptr<u8>>, arguments: Option<std.ffi.Ptr<u8>>, count: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_call"
+    fn functions(engine: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_functions"
+    fn parameters(engine: Option<std.ffi.Ptr<u8>>, function: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_parameters"
+    fn formula_new(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, formula: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_new"
+    fn formula_free(formula: Option<std.ffi.Ptr<u8>>) = "bc_c_dna_formula_free"
+    fn formula_text(formula: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_text"
+    fn formula_place(formula: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_place"
+    fn formula_set(formula: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, cells: Option<std.ffi.Ptr<u8>>, count: u32) -> i32 = "bc_c_dna_formula_set"
+    fn formula_name(formula: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_name"
+    fn formula_value(formula: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_value"
+    fn formula_shown(formula: Option<std.ffi.Ptr<u8>>, format: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_shown"
+    fn formula_problems(formula: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_problems"
+    fn formula_steps(formula: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_steps"
+    fn formula_part(formula: Option<std.ffi.Ptr<u8>>, start: u32, length: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_part"
+    fn formula_reads(formula: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_formula_reads"
+    fn complete(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, caret: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_complete"
+    fn call_at(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, caret: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_call_at"
+    fn highlight(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_highlight"
+    fn define(engine: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, function: Option<std.ffi.Ptr<u8>>, user: Option<std.ffi.Ptr<u8>>) -> i32 = "bc_c_dna_define"
+    fn answer(call: Option<std.ffi.Ptr<u8>>, value: Option<std.ffi.Ptr<u8>>) = "bc_c_dna_answer"
+}
+
+@export("dna_version") pub fn dna_version() -> u32 needs { DnaCBridge } { DnaCBridge.version() }
+@export("dna_length") pub fn dna_length(text: Option<std.ffi.Ptr<u8>>) -> std.ffi.CSize needs { DnaCBridge } { DnaCBridge.length(text) }
+@export("dna_copy") pub fn dna_copy(to: Option<std.ffi.Ptr<u8>>, from: Option<std.ffi.Ptr<u8>>, size: std.ffi.CSize) needs { DnaCBridge } { DnaCBridge.copy(to, from, size) }
+@export("dna_from_utf8") pub fn dna_from_utf8(from: Option<std.ffi.Ptr<u8>>, to: Option<std.ffi.Ptr<u8>>, room: std.ffi.CSize, length: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.from_utf8(from, to, room, length) }
+@export("dna_to_utf8") pub fn dna_to_utf8(from: Option<std.ffi.Ptr<u8>>, units: std.ffi.CSize, to: Option<std.ffi.Ptr<u8>>, room: std.ffi.CSize, length: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.to_utf8(from, units, to, room, length) }
+@export("dna_engine_new") pub fn dna_engine_new(settings: Option<std.ffi.Ptr<u8>>, engine: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.engine_new(settings, engine) }
+@export("dna_engine_free") pub fn dna_engine_free(engine: Option<std.ffi.Ptr<u8>>) needs { DnaCBridge } { DnaCBridge.engine_free(engine) }
+@export("dna_processor") pub fn dna_processor(engine: Option<std.ffi.Ptr<u8>>) -> u32 needs { DnaCBridge } { DnaCBridge.processor(engine) }
+@export("dna_last_error") pub fn dna_last_error(engine: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> needs { DnaCBridge } { DnaCBridge.last_error(engine) }
+@export("dna_free") pub fn dna_free(answer: Option<std.ffi.Ptr<u8>>) needs { DnaCBridge } { DnaCBridge.free_tbl(answer) }
+@export("dna_call") pub fn dna_call(engine: Option<std.ffi.Ptr<u8>>, function: Option<std.ffi.Ptr<u8>>, arguments: Option<std.ffi.Ptr<u8>>, count: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.call(engine, function, arguments, count, answer) }
+@export("dna_functions") pub fn dna_functions(engine: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.functions(engine, answer) }
+@export("dna_parameters") pub fn dna_parameters(engine: Option<std.ffi.Ptr<u8>>, function: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.parameters(engine, function, answer) }
+@export("dna_formula_new") pub fn dna_formula_new(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, formula: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_new(engine, text, formula) }
+@export("dna_formula_free") pub fn dna_formula_free(formula: Option<std.ffi.Ptr<u8>>) needs { DnaCBridge } { DnaCBridge.formula_free(formula) }
+@export("dna_formula_text") pub fn dna_formula_text(formula: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_text(formula, text) }
+@export("dna_formula_place") pub fn dna_formula_place(formula: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_place(formula, address) }
+@export("dna_formula_set") pub fn dna_formula_set(formula: Option<std.ffi.Ptr<u8>>, address: Option<std.ffi.Ptr<u8>>, cells: Option<std.ffi.Ptr<u8>>, count: u32) -> i32 needs { DnaCBridge } { DnaCBridge.formula_set(formula, address, cells, count) }
+@export("dna_formula_name") pub fn dna_formula_name(formula: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_name(formula, name, text) }
+@export("dna_formula_value") pub fn dna_formula_value(formula: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_value(formula, answer) }
+@export("dna_formula_shown") pub fn dna_formula_shown(formula: Option<std.ffi.Ptr<u8>>, format: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_shown(formula, format, answer) }
+@export("dna_formula_problems") pub fn dna_formula_problems(formula: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_problems(formula, answer) }
+@export("dna_formula_steps") pub fn dna_formula_steps(formula: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_steps(formula, answer) }
+@export("dna_formula_part") pub fn dna_formula_part(formula: Option<std.ffi.Ptr<u8>>, start: u32, length: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_part(formula, start, length, answer) }
+@export("dna_formula_reads") pub fn dna_formula_reads(formula: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.formula_reads(formula, answer) }
+@export("dna_complete") pub fn dna_complete(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, caret: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.complete(engine, text, caret, answer) }
+@export("dna_call_at") pub fn dna_call_at(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, caret: u32, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.call_at(engine, text, caret, answer) }
+@export("dna_highlight") pub fn dna_highlight(engine: Option<std.ffi.Ptr<u8>>, text: Option<std.ffi.Ptr<u8>>, answer: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.highlight(engine, text, answer) }
+@export("dna_define") pub fn dna_define(engine: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, function: Option<std.ffi.Ptr<u8>>, user: Option<std.ffi.Ptr<u8>>) -> i32 needs { DnaCBridge } { DnaCBridge.define(engine, name, function, user) }
+@export("dna_answer") pub fn dna_answer(call: Option<std.ffi.Ptr<u8>>, value: Option<std.ffi.Ptr<u8>>) needs { DnaCBridge } { DnaCBridge.answer(call, value) }

@@ -1,0 +1,81 @@
+namespace calc_engine
+
+test "multi-sheet DAG, incremental dirty recalc, spills, #SPILL!, and A1#" {
+    let eng = WorkbookEngine.new()
+    let s2 = eng.ensure_sheet("Data")
+    eng.set_value(s2, 1u32, 1u32, calc_value.val_num(10.0))
+    eng.set_value(s2, 2u32, 1u32, calc_value.val_num(32.0))
+    eng.set_formula(0u32, 1u32, 1u32, "=SUM(Data!A1:A2)")
+    eng.set_formula(0u32, 2u32, 1u32, "=A1*2")
+    recalc(mut eng)
+    if eng.get_value(0u32, 1u32, 1u32) is .Number { v } { assert v == 42.0 } else { assert false }
+    if eng.get_value(0u32, 2u32, 1u32) is .Number { v } { assert v == 84.0 } else { assert false }
+    // Update precedent and recalc incrementally
+    eng.set_value(s2, 1u32, 1u32, calc_value.val_num(18.0))
+    recalc(mut eng)
+    if eng.get_value(0u32, 2u32, 1u32) is .Number { v } { assert v == 100.0 } else { assert false }
+    // Dynamic spill + A1# reference
+    eng.set_formula(0u32, 1u32, 3u32, "=SEQUENCE(3, 1, 1, 1)")
+    eng.set_formula(0u32, 1u32, 4u32, "=SUM(C1#)")
+    recalc(mut eng)
+    if eng.get_value(0u32, 3u32, 3u32) is .Number { v } { assert v == 3.0 } else { assert false }
+    if eng.get_value(0u32, 1u32, 4u32) is .Number { v } { assert v == 6.0 } else { assert false }
+    // Blocking cell triggers #SPILL!
+    eng.set_value(0u32, 2u32, 3u32, calc_value.val_num(999.0))
+    recalc(mut eng)
+    assert eng.get_value(0u32, 1u32, 3u32) is .Error { e: .Spill }
+}
+
+test "cycle detection, PR-4A iterative non-convergence, and C-19 DataTable bounds" {
+    let eng = WorkbookEngine.new()
+    eng.set_formula(0u32, 1u32, 1u32, "=A1+1")
+    recalc(mut eng)
+    assert eng.cycle_cells.len() == 1u64
+    assert eng.get_value(0u32, 1u32, 1u32) is .Error { e: .Value }
+    // PR-4A: iterative calc with error must run all iterations and never treat error as converged
+    eng.iterative_calc = true
+    eng.max_iterations = 5u32
+    eng.set_formula(0u32, 1u32, 1u32, "=1/0+A1")
+    recalc(mut eng)
+    assert eng.get_value(0u32, 1u32, 1u32) is .Error { .. }
+    // C-19: oversized DataTable rejected BEFORE iteration
+    let big = (try calc_value.GridArea.from_bounds(calc_value.SheetId.new(0u32), 1u32, 1u32, 100000u32, 100u32)).ok()
+    if big is .Some(area) {
+        let def = DataTableDef { target: area, row_input: .None, col_input: .None }
+        assert eval_data_table(mut eng, def) is .Err(.Calc)
+    } else { assert false }
+}
+
+test "1D DataTable and parallel wave recalculation parity" {
+    let eng = WorkbookEngine.new()
+    eng.set_value(0u32, 1u32, 1u32, calc_value.val_num(2.0)) // input A1
+    eng.set_formula(0u32, 1u32, 3u32, "=A1*A1")             // header C1
+    eng.set_value(0u32, 2u32, 2u32, calc_value.val_num(3.0))
+    eng.set_value(0u32, 3u32, 2u32, calc_value.val_num(5.0))
+    let area = (try calc_value.GridArea.from_bounds(calc_value.SheetId.new(0u32), 1u32, 2u32, 3u32, 3u32)).ok()
+    let ci = (try calc_value.CellKey.new(calc_value.SheetId.new(0u32), 1u32, 1u32)).ok()
+    if area is .Some(a) && ci is .Some(k) {
+        let res = eval_data_table(mut eng, DataTableDef { target: a, row_input: .None, col_input: .Some(k) })
+        assert res is .Ok(_)
+        if eng.get_value(0u32, 2u32, 3u32) is .Number { v } { assert v == 9.0 } else { assert false }
+        if eng.get_value(0u32, 3u32, 3u32) is .Number { v } { assert v == 25.0 } else { assert false }
+    } else { assert false }
+    // Parallel wave parity over 20 independent formulas
+    let p_eng = WorkbookEngine.new()
+    for r in 1u32..21u32 {
+        p_eng.set_value(0u32, r, 1u32, calc_value.val_num(r.to_f64()))
+        p_eng.set_formula(0u32, r, 2u32, "=A${r}*3+1")
+    }
+    provide { std.tasks.PoolTasks } { recalc_parallel(mut p_eng) }
+    if p_eng.get_value(0u32, 20u32, 2u32) is .Number { v } { assert v == 61.0 } else { assert false }
+}
+
+test "1000-cell chain DAG sanity" {
+    let eng = WorkbookEngine.new()
+    eng.set_value(0u32, 1u32, 1u32, calc_value.val_num(1.0))
+    for r in 2u32..1001u32 {
+        eng.set_formula(0u32, r, 1u32, "=A${r - 1u32}+1")
+    }
+    recalc(mut eng)
+    if eng.get_value(0u32, 1000u32, 1u32) is .Number { v } { assert v == 1000.0 } else { assert false }
+}

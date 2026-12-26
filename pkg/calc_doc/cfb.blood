@@ -1,0 +1,253 @@
+namespace calc_doc
+
+// Single shared MS-CFB (OLE2 Compound File Binary) container reader AND
+// MS-OVBA (§2.4.1) LZ77 decompressor used by XLS (BIFF8), XLSM/XLSB vbaProject.bin,
+// CalcVBA, and CalcForms — one codec, zero duplication.
+// Enforces FAT chain-cycle detection and `LoadBudgets` step limits.
+
+const CFB_MAGIC: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+const FREESECT: u32 = 0xFFFFFFFFu32
+const ENDOFCHAIN: u32 = 0xFFFFFFFEu32
+
+@derive(Eq, Show)
+pub struct CfbEntry {
+    pub name: str
+    pub obj_type: u8 // 1=storage, 2=stream, 5=root
+    pub start_sect: u32
+    pub size: u64
+}
+
+pub struct CfbArchive {
+    raw: Vec<u8>
+    sector_size: u64
+    mini_sector_size: u64
+    mini_cutoff: u64
+    fat: Vec<u32>
+    entries: Vec<CfbEntry>
+    mini_stream: Vec<u8>
+    mini_fat: Vec<u32>
+}
+
+pub fn CfbArchive.parse(data: [u8], budgets: calc_security.LoadBudgets) -> Result<CfbArchive, DocError> {
+    if data.len < 512u64 { return .Err(.Truncated) }
+    for i in 0u64..8u64 {
+        if data[i] != CFB_MAGIC[i] { return .Err(.Malformed) }
+    }
+    let sect_shift = read_u16_le(data, 30u64) ?? 9u16
+    if sect_shift < 7u16 || sect_shift > 14u16 { return .Err(.Malformed) }
+    let sector_size = 1u64 << sect_shift.to_u64()
+    let mini_shift = read_u16_le(data, 32u64) ?? 6u16
+    let mini_sector_size = 1u64 << mini_shift.to_u64()
+    let num_fat_sects = (read_u32_le(data, 44u64) ?? 0u32).to_u64()
+    let first_dir_sect = read_u32_le(data, 48u64) ?? ENDOFCHAIN
+    let mini_cutoff = (read_u32_le(data, 56u64) ?? 4096u32).to_u64()
+    let first_minifat_sect = read_u32_le(data, 60u64) ?? ENDOFCHAIN
+    let num_minifat_sects = (read_u32_le(data, 64u64) ?? 0u32).to_u64()
+    let first_difat_sect = read_u32_le(data, 68u64) ?? ENDOFCHAIN
+    let num_difat_sects = (read_u32_le(data, 72u64) ?? 0u32).to_u64()
+
+    // Collect FAT sector numbers from header DIFAT (109 entries) + DIFAT chain
+    let fat_sects: Vec<u32> = []
+    for i in 0u64..109u64 {
+        let s = read_u32_le(data, 76u64 + i * 4u64) ?? FREESECT
+        if s != FREESECT && s != ENDOFCHAIN { fat_sects.push(s) }
+    }
+    let cur_difat = first_difat_sect
+    let dsteps: u64 = 0u64
+    let difat_seen = Set.new<u32>()
+    while cur_difat != ENDOFCHAIN && cur_difat != FREESECT && dsteps < num_difat_sects && dsteps < budgets.max_cfb_chain_steps {
+        if difat_seen.contains(cur_difat) { return .Err(.CycleInFat) }
+        difat_seen.insert(cur_difat)
+        let off = (cur_difat.to_u64() + 1u64) * sector_size
+        if off + sector_size > data.len { return .Err(.Truncated) }
+        let entries_per = sector_size / 4u64 - 1u64
+        for j in 0u64..entries_per {
+            let s = read_u32_le(data, off + j * 4u64) ?? FREESECT
+            if s != FREESECT && s != ENDOFCHAIN { fat_sects.push(s) }
+        }
+        cur_difat = read_u32_le(data, off + entries_per * 4u64) ?? ENDOFCHAIN
+        dsteps += 1u64
+    }
+    if fat_sects.len() > num_fat_sects && num_fat_sects > 0u64 {
+        while fat_sects.len() > num_fat_sects {
+            let _ = fat_sects.pop() catch { _ => 0u32 }
+        }
+    }
+
+    // Build FAT table
+    let fat: Vec<u32> = []
+    let ints_per_sect = sector_size / 4u64
+    for fs in fat_sects {
+        let off = (fs.to_u64() + 1u64) * sector_size
+        if off + sector_size > data.len { return .Err(.Truncated) }
+        for j in 0u64..ints_per_sect {
+            fat.push(read_u32_le(data, off + j * 4u64) ?? FREESECT)
+        }
+    }
+
+    // Read directory stream with cycle protection
+    let dir_bytes = read_chain_raw(data, fat.view_of(), sector_size, first_dir_sect, budgets.max_cfb_chain_steps)?
+    let entries: Vec<CfbEntry> = []
+    let root_start = ENDOFCHAIN
+    let root_size: u64 = 0u64
+    let dpos: u64 = 0u64
+    while dpos + 128u64 <= dir_bytes.len() {
+        let name_len = (read_u16_le(dir_bytes.view_of(), dpos + 64u64) ?? 0u16).to_u64()
+        let obj_type = dir_bytes[dpos + 66u64]
+        if obj_type != 0u8 && name_len >= 2u64 && name_len <= 64u64 {
+            let nm_bytes = dir_bytes.view_of()[dpos..(dpos + name_len - 2u64)]
+            let name = decode_utf16_le(nm_bytes)
+            let start_sect = read_u32_le(dir_bytes.view_of(), dpos + 116u64) ?? ENDOFCHAIN
+            let sz_lo = (read_u32_le(dir_bytes.view_of(), dpos + 120u64) ?? 0u32).to_u64()
+            let sz_hi = if sector_size == 4096u64 { (read_u32_le(dir_bytes.view_of(), dpos + 124u64) ?? 0u32).to_u64() } else { 0u64 }
+            let sz = sz_lo | (sz_hi << 32u64)
+            if obj_type == 5u8 {
+                root_start = start_sect
+                root_size = sz
+            }
+            entries.push(CfbEntry { name, obj_type, start_sect, size: sz })
+        }
+        dpos += 128u64
+    }
+
+    // Read mini-FAT and mini-stream (root entry)
+    let mini_fat: Vec<u32> = []
+    if first_minifat_sect != ENDOFCHAIN && num_minifat_sects > 0u64 {
+        let mf_bytes = read_chain_raw(data, fat.view_of(), sector_size, first_minifat_sect, budgets.max_cfb_chain_steps)?
+        let j: u64 = 0u64
+        while j + 4u64 <= mf_bytes.len() {
+            mini_fat.push(read_u32_le(mf_bytes.view_of(), j) ?? FREESECT)
+            j += 4u64
+        }
+    }
+    let mini_stream: Vec<u8> = []
+    if root_start != ENDOFCHAIN && root_size > 0u64 {
+        let ms = read_chain_raw(data, fat.view_of(), sector_size, root_start, budgets.max_cfb_chain_steps)?
+        let keep = if root_size < ms.len() { root_size } else { ms.len() }
+        for i in 0u64..keep { mini_stream.push(ms[i]) }
+    }
+
+    let raw_copy: Vec<u8> = Vec.with_capacity<u8>(data.len)
+    for b in data { raw_copy.push(b) }
+    .Ok(CfbArchive { raw: raw_copy, sector_size, mini_sector_size, mini_cutoff, fat, entries, mini_stream, mini_fat })
+}
+
+fn read_chain_raw(data: [u8], fat: [u32], sector_size: u64, start: u32, max_steps: u64) -> Result<Vec<u8>, DocError> {
+    let out: Vec<u8> = []
+    let seen = Set.new<u32>()
+    let cur = start
+    let steps: u64 = 0u64
+    while cur != ENDOFCHAIN && cur != FREESECT {
+        if seen.contains(cur) { return .Err(.CycleInFat) }
+        if steps >= max_steps { return .Err(.BudgetExceeded) }
+        seen.insert(cur)
+        let off = (cur.to_u64() + 1u64) * sector_size
+        if off + sector_size > data.len { return .Err(.Truncated) }
+        for i in 0u64..sector_size { out.push(data[off + i]) }
+        let idx = cur.to_u64()
+        if idx >= fat.len { break }
+        cur = fat[idx]
+        steps += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn CfbArchive.stream_names(a: CfbArchive) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in a.entries {
+        if e.obj_type == 2u8 { out.push(e.name.clone()) }
+    }
+    out
+}
+
+pub fn CfbArchive.read_stream(a: CfbArchive, name: str, budgets: calc_security.LoadBudgets) -> Result<Vec<u8>, DocError> {
+    for e in a.entries {
+        if e.obj_type == 2u8 && e.name == name {
+            if e.size > budgets.max_entry_bytes { return .Err(.BudgetExceeded) }
+            if e.size < a.mini_cutoff && a.mini_stream.len() > 0u64 {
+                let out: Vec<u8> = []
+                let seen = Set.new<u32>()
+                let cur = e.start_sect
+                let steps: u64 = 0u64
+                while cur != ENDOFCHAIN && cur != FREESECT && out.len() < e.size {
+                    if seen.contains(cur) { return .Err(.CycleInFat) }
+                    if steps >= budgets.max_cfb_chain_steps { return .Err(.BudgetExceeded) }
+                    seen.insert(cur)
+                    let off = cur.to_u64() * a.mini_sector_size
+                    if off >= a.mini_stream.len() { break }
+                    let end = if off + a.mini_sector_size < a.mini_stream.len() { off + a.mini_sector_size } else { a.mini_stream.len() }
+                    for i in off..end {
+                        if out.len() >= e.size { break }
+                        out.push(a.mini_stream[i])
+                    }
+                    let idx = cur.to_u64()
+                    if idx >= a.mini_fat.len() { break }
+                    cur = a.mini_fat[idx]
+                    steps += 1u64
+                }
+                return .Ok(out)
+            }
+            let full = read_chain_raw(a.raw.view_of(), a.fat.view_of(), a.sector_size, e.start_sect, budgets.max_cfb_chain_steps)?
+            let keep = if e.size < full.len() { e.size } else { full.len() }
+            let trimmed: Vec<u8> = Vec.with_capacity<u8>(keep)
+            for i in 0u64..keep { trimmed.push(full[i]) }
+            return .Ok(trimmed)
+        }
+    }
+    .Err(.Malformed)
+}
+
+/// `[MS-OVBA] §2.4.1` LZ77 decompression (used by XLSM/XLSB/XLS VBA projects).
+/// Enforces `max_out` to prevent compression-bomb expansion.
+pub fn ovba_decompress(src: [u8], max_out: u64) -> Result<Vec<u8>, DocError> {
+    if src.len < 3u64 || src[0u64] != 0x01u8 { return .Err(.Malformed) }
+    let out: Vec<u8> = []
+    let pos: u64 = 1u64
+    while pos + 2u64 <= src.len {
+        let hdr = read_u16_le(src, pos) ?? { return .Err(.Truncated) }
+        pos += 2u64
+        let chunk_len = (hdr & 0x0FFFu16).to_u64() + 1u64
+        let compressed = (hdr & 0x8000u16) != 0u16
+        let chunk_end = pos + chunk_len
+        if chunk_end > src.len { return .Err(.Truncated) }
+        if !compressed {
+            if out.len() + chunk_len > max_out { return .Err(.BudgetExceeded) }
+            for i in pos..chunk_end { out.push(src[i]) }
+            pos = chunk_end
+            continue
+        }
+        let decomp_start = out.len()
+        while pos < chunk_end {
+            let flags = src[pos]
+            pos += 1u64
+            for bit in 0u8..8u8 {
+                if pos >= chunk_end { break }
+                if ((flags >> bit) & 1u8) == 0u8 {
+                    if out.len() >= max_out { return .Err(.BudgetExceeded) }
+                    out.push(src[pos])
+                    pos += 1u64
+                } else {
+                    if pos + 2u64 > chunk_end { return .Err(.Truncated) }
+                    let token = read_u16_le(src, pos) ?? { return .Err(.Truncated) }
+                    pos += 2u64
+                    let diff = out.len() - decomp_start
+                    let bit_count: u32 = 4u32
+                    while (1u64 << bit_count) < diff { bit_count += 1u32 }
+                    if bit_count > 12u32 { bit_count = 12u32 }
+                    let len_mask = 0xFFFFu16 >> bit_count.to_u16()
+                    let off_mask = len_mask ^ 0xFFFFu16
+                    let copy_len = (token & len_mask).to_u64() + 3u64
+                    let offset = (((token & off_mask) >> (16u32 - bit_count).to_u16()).to_u64()) + 1u64
+                    if offset > out.len() - decomp_start || out.len() + copy_len > max_out {
+                        return .Err(.Malformed)
+                    }
+                    for _ in 0u64..copy_len {
+                        let b = out[out.len() - offset]
+                        out.push(b)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(out)
+}

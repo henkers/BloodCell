@@ -1,0 +1,505 @@
+namespace calc_func
+
+// Logical, Information, Lookup, and Dynamic-Array reshaping functions.
+// Special forms needing lazy/closure/ref context (LET, LAMBDA, MAP, REDUCE, SCAN,
+// BYROW, BYCOL, MAKEARRAY, OFFSET, INDIRECT, ISREF) are also handled in `calc_fml`.
+
+fn dedup_push(mut out: Vec<calc_value.CellValue>, move v: calc_value.CellValue) {
+    for existing in out {
+        if calc_value.excel_compare(existing, v) is .Ok(.Equal) { return }
+    }
+    out.push(move v)
+}
+
+fn row_key_eq(a: calc_value.CellValue, ra: u32, b: calc_value.CellValue, rb: u32, cols: u32) -> bool {
+    for c in 0u32..cols {
+        match calc_value.excel_compare(matrix_get(a, ra, c), matrix_get(b, rb, c)) {
+            .Ok(.Equal) => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+fn sort_indices_by(keys: [calc_value.CellValue], ascending: bool) -> Vec<u32> {
+    let n = keys.len
+    let idxs: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { idxs.push(i.to_u32()) }
+    // Bottom-up stable merge sort over indices
+    if n <= 1u64 { return idxs }
+    let buf: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { buf.push(0u32) }
+    let width: u64 = 1u64
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + width * 2u64 < n { lo + width * 2u64 } else { n }
+            let i = lo; let j = mid; let k = lo
+            while i < mid && j < hi {
+                let ord = calc_value.excel_compare(keys[idxs[i].to_u64()], keys[idxs[j].to_u64()])
+                let take_left = match ord {
+                    .Ok(.Less) => ascending
+                    .Ok(.Greater) => !ascending
+                    .Ok(.Equal) => true
+                    .Err(_) => true
+                }
+                if take_left { buf[k] = idxs[i]; i += 1u64 } else { buf[k] = idxs[j]; j += 1u64 }
+                k += 1u64
+            }
+            while i < mid { buf[k] = idxs[i]; i += 1u64; k += 1u64 }
+            while j < hi { buf[k] = idxs[j]; j += 1u64; k += 1u64 }
+            lo += width * 2u64
+        }
+        for t in 0u64..n { idxs[t] = buf[t] }
+        width = width * 2u64
+    }
+    idxs
+}
+
+fn match_value(lookup: calc_value.CellValue, arr: [calc_value.CellValue], match_mode: i64, search_mode: i64) -> Option<u64> {
+    let n = arr.len
+    if n == 0u64 { return .None }
+    if match_mode == 0i64 {
+        if search_mode == -1i64 {
+            let i = n
+            while i > 0u64 {
+                i -= 1u64
+                if criteria_eq_lookup(arr[i], lookup) { return .Some(i) }
+            }
+            return .None
+        }
+        for i in 0u64..n {
+            if criteria_eq_lookup(arr[i], lookup) { return .Some(i) }
+        }
+        return .None
+    }
+    if match_mode == 2i64 {
+        let pat = to_text(lookup).ok() ?? { return .None }
+        for i in 0u64..n {
+            if arr[i] is .Text { s } {
+                if wildcard_match_ci(pat, s) { return .Some(i) }
+            }
+        }
+        return .None
+    }
+    // Exact or next smaller (-1) / next larger (1)
+    let best: Option<u64> = .None
+    for i in 0u64..n {
+        match calc_value.excel_compare(arr[i], lookup) {
+            .Ok(.Equal) => return .Some(i)
+            .Ok(.Less) => if match_mode == -1i64 {
+                if best is .Some(b) {
+                    if calc_value.excel_compare(arr[i], arr[b]) is .Ok(.Greater) { best = .Some(i) }
+                } else { best = .Some(i) }
+            }
+            .Ok(.Greater) => if match_mode == 1i64 {
+                if best is .Some(b) {
+                    if calc_value.excel_compare(arr[i], arr[b]) is .Ok(.Less) { best = .Some(i) }
+                } else { best = .Some(i) }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+fn criteria_eq_lookup(cell: calc_value.CellValue, lookup: calc_value.CellValue) -> bool {
+    match (cell, lookup) {
+        (.Text { s: a }, .Text { s: b }) => {
+            if has_wildcard(b) { wildcard_match_ci(b, a) } else { calc_value.excel_eq_ci(a, b) }
+        }
+        _ => if calc_value.excel_compare(cell, lookup) is .Ok(.Equal) { true } else { false }
+    }
+}
+
+pub fn eval_logical_info_lookup(name: str, args: [calc_value.CellValue]) -> Option<calc_value.CellValue> {
+    match name {
+        "TRUE" => .Some(calc_value.val_bool(true))
+        "FALSE" => .Some(calc_value.val_bool(false))
+        "NA" => .Some(.Error { e: .NA })
+        "NOT" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            .Some(match to_bool(args[0u64]) { .Ok(b) => calc_value.val_bool(!b), .Err(e) => .Error { e } })
+        }
+        "AND" => {
+            let saw = false
+            for a in args {
+                for c in flatten_values(a) {
+                    match c {
+                        .Bool { b } => { saw = true; if !b { return .Some(calc_value.val_bool(false)) } }
+                        .Number { v } => { saw = true; if v == 0.0 { return .Some(calc_value.val_bool(false)) } }
+                        .Error { e } => return .Some(.Error { e })
+                        _ => {}
+                    }
+                }
+            }
+            .Some(if saw { calc_value.val_bool(true) } else { .Error { e: .Value } })
+        }
+        "OR" => {
+            let saw = false
+            for a in args {
+                for c in flatten_values(a) {
+                    match c {
+                        .Bool { b } => { saw = true; if b { return .Some(calc_value.val_bool(true)) } }
+                        .Number { v } => { saw = true; if v != 0.0 { return .Some(calc_value.val_bool(true)) } }
+                        .Error { e } => return .Some(.Error { e })
+                        _ => {}
+                    }
+                }
+            }
+            .Some(if saw { calc_value.val_bool(false) } else { .Error { e: .Value } })
+        }
+        "XOR" => {
+            let parity = false
+            let saw = false
+            for a in args {
+                for c in flatten_values(a) {
+                    match c {
+                        .Bool { b } => { saw = true; if b { parity = !parity } }
+                        .Number { v } => { saw = true; if v != 0.0 { parity = !parity } }
+                        .Error { e } => return .Some(.Error { e })
+                        _ => {}
+                    }
+                }
+            }
+            .Some(if saw { calc_value.val_bool(parity) } else { .Error { e: .Value } })
+        }
+        "IF" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let cond = match to_bool(args[0u64]) { .Ok(b) => b, .Err(e) => return .Some(.Error { e }) }
+            if cond { .Some(args[1u64].clone()) }
+            else if args.len == 3u64 { .Some(args[2u64].clone()) }
+            else { .Some(calc_value.val_bool(false)) }
+        }
+        "IFERROR" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            if args[0u64] is .Error { .. } { .Some(args[1u64].clone()) } else { .Some(args[0u64].clone()) }
+        }
+        "IFNA" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            if args[0u64] is .Error { e: .NA } { .Some(args[1u64].clone()) } else { .Some(args[0u64].clone()) }
+        }
+        "CHOOSE" => {
+            if args.len < 2u64 { return .Some(.Error { e: .Value }) }
+            let idx = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if idx < 1i64 || idx.to_u64() >= args.len { return .Some(.Error { e: .Value }) }
+            .Some(args[idx.to_u64()].clone())
+        }
+        "ISBLANK" => if args.len == 1u64 { .Some(calc_value.val_bool(first_scalar(args[0u64]).is_empty())) } else { .Some(.Error { e: .Value }) }
+        "ISERROR" => if args.len == 1u64 { .Some(calc_value.val_bool(first_scalar(args[0u64]).is_error())) } else { .Some(.Error { e: .Value }) }
+        "ISERR" => if args.len == 1u64 {
+            let sc = first_scalar(args[0u64])
+            .Some(calc_value.val_bool(sc.is_error() && !(sc is .Error { e: .NA })))
+        } else { .Some(.Error { e: .Value }) }
+        "ISNA" => if args.len == 1u64 { .Some(calc_value.val_bool(first_scalar(args[0u64]) is .Error { e: .NA })) } else { .Some(.Error { e: .Value }) }
+        "ISLOGICAL" => if args.len == 1u64 { .Some(calc_value.val_bool(first_scalar(args[0u64]) is .Bool { .. })) } else { .Some(.Error { e: .Value }) }
+        "ISNUMBER" => if args.len == 1u64 { .Some(calc_value.val_bool(first_scalar(args[0u64]) is .Number { .. })) } else { .Some(.Error { e: .Value }) }
+        "ISTEXT" => if args.len == 1u64 { .Some(calc_value.val_bool(first_scalar(args[0u64]) is .Text { .. })) } else { .Some(.Error { e: .Value }) }
+        "ISNONTEXT" => if args.len == 1u64 { .Some(calc_value.val_bool(!(first_scalar(args[0u64]) is .Text { .. }))) } else { .Some(.Error { e: .Value }) }
+        "ISOMITTED" => if args.len == 1u64 { .Some(calc_value.val_bool(args[0u64] is .Missing)) } else { .Some(.Error { e: .Value }) }
+        "ISEVEN" => if args.len == 1u64 {
+            let n = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_bool((n % 2i64) == 0i64))
+        } else { .Some(.Error { e: .Value }) }
+        "ISODD" => if args.len == 1u64 {
+            let n = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_bool((n % 2i64) != 0i64))
+        } else { .Some(.Error { e: .Value }) }
+        "TYPE" => if args.len == 1u64 { .Some(calc_value.val_num(args[0u64].excel_type().to_f64())) } else { .Some(.Error { e: .Value }) }
+        "ERROR.TYPE" => if args.len == 1u64 {
+            match first_scalar(args[0u64]) {
+                .Error { e } => .Some(calc_value.val_num(e.error_type_num().to_f64()))
+                _ => .Some(.Error { e: .NA })
+            }
+        } else { .Some(.Error { e: .Value }) }
+        "N" => if args.len == 1u64 {
+            match first_scalar(args[0u64]) {
+                .Number { v } => .Some(calc_value.val_num(v))
+                .Bool { b } => .Some(calc_value.val_num(if b { 1.0 } else { 0.0 }))
+                .Error { e } => .Some(.Error { e })
+                _ => .Some(calc_value.val_num(0.0))
+            }
+        } else { .Some(.Error { e: .Value }) }
+        "T" => if args.len == 1u64 {
+            match first_scalar(args[0u64]) {
+                .Text { s } => .Some(calc_value.val_text(s))
+                .Error { e } => .Some(.Error { e })
+                _ => .Some(calc_value.val_text(""))
+            }
+        } else { .Some(.Error { e: .Value }) }
+        "VALUE" => if args.len == 1u64 {
+            match to_num(args[0u64]) { .Ok(v) => .Some(calc_value.val_num(v)), .Err(e) => .Some(.Error { e }) }
+        } else { .Some(.Error { e: .Value }) }
+        "ROWS" => if args.len == 1u64 { let (r, _) = matrix_dims(args[0u64]); .Some(calc_value.val_num(r.to_f64())) } else { .Some(.Error { e: .Value }) }
+        "COLUMNS" => if args.len == 1u64 { let (_, c) = matrix_dims(args[0u64]); .Some(calc_value.val_num(c.to_f64())) } else { .Some(.Error { e: .Value }) }
+        "ADDRESS" => {
+            if args.len < 2u64 || args.len > 5u64 { return .Some(.Error { e: .Value }) }
+            let r = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let c = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if r < 1i64 || r > calc_value.MAX_ROWS.to_i64() || c < 1i64 || c > calc_value.MAX_COLUMNS.to_i64() { return .Some(.Error { e: .Value }) }
+            let abs_mode = if args.len >= 3u64 && !(args[2u64] is .Missing) { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            let col_s = calc_value.col_to_letters(c.to_u32())
+            let body = match abs_mode {
+                1i64 => "$${col_s}$$${r}"
+                2i64 => "${col_s}$$${r}"
+                3i64 => "$${col_s}${r}"
+                4i64 => "${col_s}${r}"
+                _ => return .Some(.Error { e: .Value })
+            }
+            if args.len >= 5u64 && !(args[4u64] is .Missing) {
+                let sh = match to_text(args[4u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                if !sh.is_empty() { body = "'${sh}'!${body}" }
+            }
+            .Some(calc_value.val_text(body))
+        }
+        "INDEX" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let (rows, cols) = matrix_dims(args[0u64])
+            let r = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let c = if args.len == 3u64 && !(args[2u64] is .Missing) {
+                match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            } else if rows == 1u32 { 0i64 } else { 1i64 }
+            // Single-row vector INDEX(A1:E1, 3) indexes column 3
+            if args.len == 2u64 && rows == 1u32 && cols > 1u32 {
+                if r < 1i64 || r.to_u32() > cols { return .Some(.Error { e: .Ref }) }
+                return .Some(matrix_get(args[0u64], 0u32, (r - 1i64).to_u32()))
+            }
+            if r < 0i64 || c < 0i64 || r.to_u32() > rows || c.to_u32() > cols { return .Some(.Error { e: .Ref }) }
+            if r == 0i64 && c == 0i64 { return .Some(args[0u64].clone()) }
+            if r == 0i64 {
+                let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rows.to_u64())
+                for rr in 0u32..rows { cells.push(matrix_get(args[0u64], rr, (c - 1i64).to_u32())) }
+                return .Some(make_array(rows, 1u32, move cells))
+            }
+            if c == 0i64 {
+                let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(cols.to_u64())
+                for cc in 0u32..cols { cells.push(matrix_get(args[0u64], (r - 1i64).to_u32(), cc)) }
+                return .Some(make_array(1u32, cols, move cells))
+            }
+            .Some(matrix_get(args[0u64], (r - 1i64).to_u32(), (c - 1i64).to_u32()))
+        }
+        "MATCH" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let lookup = first_scalar(args[0u64])
+            let arr = flatten_values(args[1u64])
+            let mtype = if args.len == 3u64 { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            let mode = if mtype == 0i64 { 0i64 } else if mtype > 0i64 { -1i64 } else { 1i64 }
+            match match_value(lookup, arr.view_of(), mode, 1i64) {
+                .Some(i) => .Some(calc_value.val_num((i + 1u64).to_f64()))
+                .None => .Some(.Error { e: .NA })
+            }
+        }
+        "XMATCH" => {
+            if args.len < 2u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
+            let lookup = first_scalar(args[0u64])
+            let arr = flatten_values(args[1u64])
+            let mm = if args.len >= 3u64 && !(args[2u64] is .Missing) { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            let sm = if args.len >= 4u64 && !(args[3u64] is .Missing) { match to_int(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            match match_value(lookup, arr.view_of(), mm, sm) {
+                .Some(i) => .Some(calc_value.val_num((i + 1u64).to_f64()))
+                .None => .Some(.Error { e: .NA })
+            }
+        }
+        "VLOOKUP" => {
+            if args.len < 3u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
+            let lookup = first_scalar(args[0u64])
+            let (rows, cols) = matrix_dims(args[1u64])
+            let col_idx = match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if col_idx < 1i64 { return .Some(.Error { e: .Value }) }
+            if col_idx.to_u32() > cols { return .Some(.Error { e: .Ref }) }
+            let approx = if args.len == 4u64 && !(args[3u64] is .Missing) { match to_bool(args[3u64]) { .Ok(b) => b, .Err(e) => return .Some(.Error { e }) } } else { true }
+            let first_col: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rows.to_u64())
+            for r in 0u32..rows { first_col.push(matrix_get(args[1u64], r, 0u32)) }
+            let mm = if approx { -1i64 } else { 0i64 }
+            match match_value(lookup, first_col.view_of(), mm, 1i64) {
+                .Some(i) => .Some(matrix_get(args[1u64], i.to_u32(), (col_idx - 1i64).to_u32()))
+                .None => .Some(.Error { e: .NA })
+            }
+        }
+        "HLOOKUP" => {
+            if args.len < 3u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
+            let lookup = first_scalar(args[0u64])
+            let (rows, cols) = matrix_dims(args[1u64])
+            let row_idx = match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if row_idx < 1i64 { return .Some(.Error { e: .Value }) }
+            if row_idx.to_u32() > rows { return .Some(.Error { e: .Ref }) }
+            let approx = if args.len == 4u64 && !(args[3u64] is .Missing) { match to_bool(args[3u64]) { .Ok(b) => b, .Err(e) => return .Some(.Error { e }) } } else { true }
+            let first_row: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(cols.to_u64())
+            for c in 0u32..cols { first_row.push(matrix_get(args[1u64], 0u32, c)) }
+            let mm = if approx { -1i64 } else { 0i64 }
+            match match_value(lookup, first_row.view_of(), mm, 1i64) {
+                .Some(i) => .Some(matrix_get(args[1u64], (row_idx - 1i64).to_u32(), i.to_u32()))
+                .None => .Some(.Error { e: .NA })
+            }
+        }
+        "XLOOKUP" => {
+            if args.len < 3u64 || args.len > 6u64 { return .Some(.Error { e: .Value }) }
+            let lookup = first_scalar(args[0u64])
+            let (lr, lc) = matrix_dims(args[1u64])
+            let (rr, rc) = matrix_dims(args[2u64])
+            let not_found = if args.len >= 4u64 && !(args[3u64] is .Missing) { args[3u64].clone() } else { calc_value.CellValue.Error { e: .NA } }
+            let mm = if args.len >= 5u64 && !(args[4u64] is .Missing) { match to_int(args[4u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            let sm = if args.len >= 6u64 && !(args[5u64] is .Missing) { match to_int(args[5u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            let keys = flatten_values(args[1u64])
+            match match_value(lookup, keys.view_of(), mm, sm) {
+                .None => .Some(not_found)
+                .Some(idx) => {
+                    if lc == 1u32 && lr == rr {
+                        let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rc.to_u64())
+                        for c in 0u32..rc { cells.push(matrix_get(args[2u64], idx.to_u32(), c)) }
+                        if rc == 1u32 { .Some(cells[0u64].clone()) } else { .Some(make_array(1u32, rc, move cells)) }
+                    } else if lr == 1u32 && lc == rc {
+                        let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rr.to_u64())
+                        for r in 0u32..rr { cells.push(matrix_get(args[2u64], r, idx.to_u32())) }
+                        if rr == 1u32 { .Some(cells[0u64].clone()) } else { .Some(make_array(rr, 1u32, move cells)) }
+                    } else {
+                        .Some(.Error { e: .Value })
+                    }
+                }
+            }
+        }
+        "SORT" => {
+            if args.len < 1u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
+            let (rows, cols) = matrix_dims(args[0u64])
+            let sort_idx = if args.len >= 2u64 && !(args[1u64] is .Missing) { match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            let sort_ord = if args.len >= 3u64 && !(args[2u64] is .Missing) { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            if sort_idx < 1i64 || sort_idx.to_u32() > cols { return .Some(.Error { e: .Value }) }
+            let keys: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rows.to_u64())
+            for r in 0u32..rows { keys.push(matrix_get(args[0u64], r, (sort_idx - 1i64).to_u32())) }
+            let idxs = sort_indices_by(keys.view_of(), sort_ord >= 0i64)
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rows.to_u64() * cols.to_u64())
+            for r in idxs {
+                for c in 0u32..cols { cells.push(matrix_get(args[0u64], r, c)) }
+            }
+            .Some(make_array(rows, cols, move cells))
+        }
+        "UNIQUE" => {
+            if args.len < 1u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let (rows, cols) = matrix_dims(args[0u64])
+            let keep: Vec<u32> = []
+            for r in 0u32..rows {
+                let dup = false
+                for kr in keep {
+                    if row_key_eq(args[0u64], r, args[0u64], kr, cols) { dup = true; break }
+                }
+                if !dup { keep.push(r) }
+            }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(keep.len() * cols.to_u64())
+            for r in keep {
+                for c in 0u32..cols { cells.push(matrix_get(args[0u64], r, c)) }
+            }
+            .Some(make_array(keep.len().to_u32(), cols, move cells))
+        }
+        "FILTER" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let (rows, cols) = matrix_dims(args[0u64])
+            let inc = flatten_values(args[1u64])
+            if inc.len() != rows.to_u64() { return .Some(.Error { e: .Value }) }
+            let keep: Vec<u32> = []
+            for r in 0u32..rows {
+                let b = match to_bool(inc[r.to_u64()]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                if b { keep.push(r) }
+            }
+            if keep.len() == 0u64 {
+                return .Some(if args.len == 3u64 { args[2u64].clone() } else { .Error { e: .Calc } })
+            }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(keep.len() * cols.to_u64())
+            for r in keep {
+                for c in 0u32..cols { cells.push(matrix_get(args[0u64], r, c)) }
+            }
+            .Some(make_array(keep.len().to_u32(), cols, move cells))
+        }
+        "TAKE" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let (rows, cols) = matrix_dims(args[0u64])
+            let take_r = if !(args[1u64] is .Missing) { match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { rows.to_i64() }
+            let take_c = if args.len == 3u64 && !(args[2u64] is .Missing) { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { cols.to_i64() }
+            if take_r == 0i64 || take_c == 0i64 { return .Some(.Error { e: .Calc }) }
+            let r_start = if take_r > 0i64 { 0u32 } else { let k = (-take_r).to_u32(); if k >= rows { 0u32 } else { rows - k } }
+            let r_end = if take_r > 0i64 { let k = take_r.to_u32(); if k < rows { k } else { rows } } else { rows }
+            let c_start = if take_c > 0i64 { 0u32 } else { let k = (-take_c).to_u32(); if k >= cols { 0u32 } else { cols - k } }
+            let c_end = if take_c > 0i64 { let k = take_c.to_u32(); if k < cols { k } else { cols } } else { cols }
+            let nr = r_end - r_start
+            let nc = c_end - c_start
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(nr.to_u64() * nc.to_u64())
+            for r in r_start..r_end {
+                for c in c_start..c_end { cells.push(matrix_get(args[0u64], r, c)) }
+            }
+            .Some(make_array(nr, nc, move cells))
+        }
+        "DROP" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let (rows, cols) = matrix_dims(args[0u64])
+            let dr = if !(args[1u64] is .Missing) { match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            let dc = if args.len == 3u64 && !(args[2u64] is .Missing) { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            let r_start = if dr > 0i64 { dr.to_u32() } else { 0u32 }
+            let r_end = if dr < 0i64 { let k = (-dr).to_u32(); if k >= rows { 0u32 } else { rows - k } } else { rows }
+            let c_start = if dc > 0i64 { dc.to_u32() } else { 0u32 }
+            let c_end = if dc < 0i64 { let k = (-dc).to_u32(); if k >= cols { 0u32 } else { cols - k } } else { cols }
+            if r_start >= r_end || c_start >= c_end { return .Some(.Error { e: .Calc }) }
+            let nr = r_end - r_start
+            let nc = c_end - c_start
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(nr.to_u64() * nc.to_u64())
+            for r in r_start..r_end {
+                for c in c_start..c_end { cells.push(matrix_get(args[0u64], r, c)) }
+            }
+            .Some(make_array(nr, nc, move cells))
+        }
+        "TOCOL" | "TOROW" => {
+            if args.len < 1u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let ignore = if args.len >= 2u64 && !(args[1u64] is .Missing) { match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            let cells: Vec<calc_value.CellValue> = []
+            for v in flatten_values(args[0u64]) {
+                let skip = (ignore == 1i64 && v.is_empty()) || (ignore == 2i64 && v.is_error()) || (ignore == 3i64 && (v.is_empty() || v.is_error()))
+                if !skip { cells.push(v.clone()) }
+            }
+            if cells.len() == 0u64 { return .Some(.Error { e: .Calc }) }
+            let n = cells.len().to_u32()
+            if name == "TOCOL" { .Some(make_array(n, 1u32, move cells)) } else { .Some(make_array(1u32, n, move cells)) }
+        }
+        "HSTACK" => {
+            if args.len == 0u64 { return .Some(.Error { e: .Value }) }
+            let max_r: u32 = 0u32
+            let total_c: u64 = 0u64
+            for a in args {
+                let (r, c) = matrix_dims(a)
+                if r > max_r { max_r = r }
+                total_c += c.to_u64()
+            }
+            if checked_array_cells(max_r.to_u64(), total_c) is .Err(e) { return .Some(.Error { e }) }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(max_r.to_u64() * total_c)
+            for r in 0u32..max_r {
+                for a in args {
+                    let (ar, ac) = matrix_dims(a)
+                    for c in 0u32..ac {
+                        cells.push(if r < ar { matrix_get(a, r, c) } else { .Error { e: .NA } })
+                    }
+                }
+            }
+            .Some(make_array(max_r, total_c.to_u32(), move cells))
+        }
+        "VSTACK" => {
+            if args.len == 0u64 { return .Some(.Error { e: .Value }) }
+            let max_c: u32 = 0u32
+            let total_r: u64 = 0u64
+            for a in args {
+                let (r, c) = matrix_dims(a)
+                if c > max_c { max_c = c }
+                total_r += r.to_u64()
+            }
+            if checked_array_cells(total_r, max_c.to_u64()) is .Err(e) { return .Some(.Error { e }) }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(total_r * max_c.to_u64())
+            for a in args {
+                let (ar, ac) = matrix_dims(a)
+                for r in 0u32..ar {
+                    for c in 0u32..max_c {
+                        cells.push(if c < ac { matrix_get(a, r, c) } else { .Error { e: .NA } })
+                    }
+                }
+            }
+            .Some(make_array(total_r.to_u32(), max_c, move cells))
+        }
+        _ => .None
+    }
+}

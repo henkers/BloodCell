@@ -1,0 +1,332 @@
+namespace calc_soft87
+
+/// 128-bit software float: `(-1)^neg * m * 2^(e - 127)` with top bit of `m` set (or `m == 0` for zero).
+@derive(Copy, Eq)
+pub struct Big {
+    pub neg: bool
+    pub e: i32
+    pub m: U128
+}
+
+pub const BIG_ZERO: Big = Big { neg: false, e: 0i32, m: U128 { lo: 0u64, hi: 0u64 } }
+pub const LN2_M: U128 = U128 { lo: 0xC9E3_B398_03F2_F6AFu64, hi: 0xB172_17F7_D1CF_79ABu64 }
+pub const PI_M: U128 = U128 { lo: 0xC4C6_628B_80DC_1CD1u64, hi: 0xC90F_DAA2_2168_C234u64 }
+pub const SQRT2_M: U128 = U128 { lo: 0x597D_89B3_754A_BE9Fu64, hi: 0xB504_F333_F9DE_6484u64 }
+
+@overflow(wrap)
+pub fn Big.norm(neg: bool, e: i32, m: U128) -> Big {
+    if u128_is_zero(m) { return BIG_ZERO }
+    let lz = u128_leading_zeros(m)
+    Big { neg, e: e - lz.to_i32(), m: u128_shl(m, lz) }
+}
+
+pub fn Big.from_unpacked(u: Unpacked) -> Big {
+    if u.class is .Zero { return BIG_ZERO }
+    Big { neg: u.neg, e: u.exp, m: u128_from_parts(u.sig, 0u64) }
+}
+
+pub fn Big.from_u64(n: u64) -> Big {
+    Big.norm(false, 127i32, u128_from_u64(n))
+}
+
+pub fn Big.from_f64(x: f64) -> Big {
+    Big.from_unpacked(ext_unpack(ext_from_f64(x)))
+}
+
+pub fn Big.ln2() -> Big { Big { neg: false, e: -1i32, m: LN2_M } }
+pub fn Big.pi() -> Big { Big { neg: false, e: 1i32, m: PI_M } }
+pub fn Big.is_zero(b: Big) -> bool { u128_is_zero(b.m) }
+pub fn Big.neg(b: Big) -> Big { Big { neg: !b.neg, e: b.e, m: b.m } }
+
+pub fn Big.scale2(b: Big, k: i32) -> Big {
+    if b.is_zero() { b } else { Big { neg: b.neg, e: b.e + k, m: b.m } }
+}
+
+@overflow(wrap)
+pub fn Big.add(a: Big, b: Big) -> Big {
+    if a.is_zero() { return b }
+    if b.is_zero() { return a }
+    let a_big = a.e > b.e || (a.e == b.e && u128_ge(a.m, b.m))
+    let big = if a_big { a } else { b }
+    let small = if a_big { b } else { a }
+    let d = (big.e - small.e).to_u32()
+    let sm = if d >= 128u32 { U128_ZERO } else { u128_shr(small.m, d) }
+    if big.neg == small.neg {
+        let (s, carry) = u128_add_carry(big.m, sm)
+        if carry {
+            Big { neg: big.neg, e: big.e + 1i32, m: u128_or(u128_shr(s, 1u32), u128_from_parts(0x8000_0000_0000_0000u64, 0u64)) }
+        } else {
+            Big { neg: big.neg, e: big.e, m: s }
+        }
+    } else {
+        Big.norm(big.neg, big.e, u128_sub(big.m, sm))
+    }
+}
+
+pub fn Big.sub(a: Big, b: Big) -> Big { a.add(b.neg()) }
+
+@overflow(wrap)
+pub fn Big.mul(a: Big, b: Big) -> Big {
+    if a.is_zero() || b.is_zero() { return BIG_ZERO }
+    let a1 = a.m.hi
+    let a0 = a.m.lo
+    let b1 = b.m.hi
+    let b0 = b.m.lo
+    let ll = a0.mul_wide(b0)
+    let lh = a0.mul_wide(b1)
+    let hl = a1.mul_wide(b0)
+    let hh = a1.mul_wide(b1)
+    let mid = u128_add(u128_add(u128_from_u64(ll.hi), u128_from_u64(lh.lo)), u128_from_u64(hl.lo))
+    let hi = u128_add(u128_add(u128_add(U128 { lo: hh.lo, hi: hh.hi }, u128_from_u64(lh.hi)), u128_from_u64(hl.hi)), u128_from_u64(mid.hi))
+    let lo_top = mid.lo >> 63u64
+    let neg = a.neg != b.neg
+    if (hi.hi >> 63u64) == 1u64 {
+        Big { neg, e: a.e + b.e + 1i32, m: hi }
+    } else {
+        Big { neg, e: a.e + b.e, m: u128_or(u128_shl(hi, 1u32), u128_from_u64(lo_top)) }
+    }
+}
+
+@overflow(wrap)
+pub fn Big.div(a: Big, b: Big) -> Big {
+    if a.is_zero() || b.is_zero() { return BIG_ZERO }
+    let neg = a.neg != b.neg
+    let r = a.m
+    let carry = false
+    let e = a.e - b.e
+    if u128_lt(a.m, b.m) {
+        carry = (a.m.hi >> 63u64) == 1u64
+        r = u128_shl(a.m, 1u32)
+        e -= 1i32
+    }
+    let q = U128_ZERO
+    for _ in 0u32..128u32 {
+        q = u128_shl(q, 1u32)
+        if carry || u128_ge(r, b.m) {
+            r = u128_sub(r, b.m)
+            q.lo = q.lo | 1u64
+        }
+        carry = (r.hi >> 63u64) == 1u64
+        r = u128_shl(r, 1u32)
+    }
+    Big { neg, e, m: q }
+}
+
+@overflow(wrap)
+pub fn Big.div_small(a: Big, n: u64) -> Big {
+    if a.is_zero() || n == 0u64 { return BIG_ZERO }
+    let (q, rem) = u128_div_rem_u64(a.m, n)
+    let lz = u128_leading_zeros(q)
+    let rem_shifted = u128_shl(u128_from_u64(rem), lz)
+    let (extra, _) = u128_div_rem_u64(rem_shifted, n)
+    Big { neg: a.neg, e: a.e - lz.to_i32(), m: u128_or(u128_shl(q, lz), extra) }
+}
+
+pub fn Big.approx(b: Big) -> f64 {
+    if b.is_zero() { return 0.0 }
+    let top = b.m.hi.to_f64()
+    let exp = b.e - 63i32
+    // Safe scaling by powers of 2
+    let v = top
+    let rem = exp
+    while rem > 500i32 { v = v * std.f64.from_bits(0x5F30_0000_0000_0000u64); rem -= 500i32 }
+    while rem < -500i32 { v = v * std.f64.from_bits(0x20B0_0000_0000_0000u64); rem += 500i32 }
+    let factor = std.f64.from_bits(((rem + 1023i32).to_u64()) << 52u64)
+    v = v * factor
+    if b.neg { -v } else { v }
+}
+
+pub fn Big.sqrt(a: Big) -> Big {
+    if a.is_zero() { return BIG_ZERO }
+    let half = calc_value.div_euclid_i64(a.e.to_i64(), 2i64).to_i32()
+    let x = Big { neg: false, e: a.e - 2i32 * half, m: a.m }
+    let y = Big.from_f64(1.0 / x.approx().sqrt())
+    let three = Big.from_u64(3u64)
+    for _ in 0u32..3u32 {
+        y = y.mul(three.sub(x.mul(y).mul(y))).scale2(-1i32)
+    }
+    x.mul(y).scale2(half)
+}
+
+pub fn Big.to_ext(b: Big, cw: u16) -> Ext80 {
+    if b.is_zero() { return ext_zero(b.neg) }
+    round_pack(b.neg, b.e, b.m, true, precision_of(cw), rc_of(cw))
+}
+
+pub fn negligible(term: Big, sum: Big) -> bool {
+    term.is_zero() || term.e < sum.e - 140i32
+}
+
+pub fn big_expm1(z: Big) -> Big {
+    if z.is_zero() { return z }
+    let term = z
+    let sum = z
+    let n: u64 = 2u64
+    loop {
+        term = term.mul(z).div_small(n)
+        if negligible(term, sum) { break sum }
+        sum = sum.add(term)
+        n += 1u64
+    }
+}
+
+pub fn big_ln(v: Big) -> Big {
+    let k = v.e
+    let f = Big { neg: false, e: 0i32, m: v.m }
+    if u128_gt(f.m, SQRT2_M) {
+        f = f.scale2(-1i32)
+        k += 1i32
+    }
+    let one = Big.from_u64(1u64)
+    let s = f.sub(one).div(f.add(one))
+    let sum = s
+    if !s.is_zero() {
+        let s2 = s.mul(s)
+        let power = s
+        let j: u64 = 3u64
+        loop {
+            power = power.mul(s2)
+            let term = power.div_small(j)
+            if negligible(term, sum) { break }
+            sum = sum.add(term)
+            j += 2u64
+        }
+    }
+    let atanh2 = sum.scale2(1i32)
+    if k == 0i32 { return atanh2 }
+    let k_abs = if k < 0i32 { (-k).to_u64() } else { k.to_u64() }
+    let kb = Big.from_u64(k_abs)
+    if k < 0i32 { kb = kb.neg() }
+    kb.mul(Big.ln2()).add(atanh2)
+}
+
+pub fn big_atan_unit(t_in: Big) -> Big {
+    if t_in.is_zero() { return t_in }
+    let one = Big.from_u64(1u64)
+    let t = t_in
+    for _ in 0u32..3u32 {
+        t = t.div(one.add(one.add(t.mul(t)).sqrt()))
+    }
+    let t2 = t.mul(t)
+    let sum = t
+    let power = t
+    let j: u64 = 3u64
+    let negative = true
+    loop {
+        power = power.mul(t2)
+        let term = power.div_small(j)
+        if negligible(term, sum) { break }
+        sum = if negative { sum.sub(term) } else { sum.add(term) }
+        negative = !negative
+        j += 2u64
+    }
+    sum.scale2(3i32)
+}
+
+pub fn big_sin(r: Big) -> Big {
+    if r.is_zero() { return r }
+    let r2 = r.mul(r).neg()
+    let term = r
+    let sum = r
+    let n: u64 = 2u64
+    loop {
+        term = term.mul(r2).div_small(n * (n + 1u64))
+        if negligible(term, sum) { break sum }
+        sum = sum.add(term)
+        n += 2u64
+    }
+}
+
+pub fn big_cos(r: Big) -> Big {
+    let one = Big.from_u64(1u64)
+    if r.is_zero() { return one }
+    let r2 = r.mul(r).neg()
+    let term = one
+    let sum = one
+    let n: u64 = 1u64
+    loop {
+        term = term.mul(r2).div_small(n * (n + 1u64))
+        if negligible(term, sum) { break sum }
+        sum = sum.add(term)
+        n += 2u64
+    }
+}
+
+pub fn ext_f2xm1_exact(x: Ext80, cw: u16) -> Ext80 {
+    let u = ext_unpack(x)
+    match u.class {
+        .Zero => return x
+        .Nan => return ext_indefinite()
+        .Inf => return if u.neg { ext_chs(ext_one(), cw) } else { x }
+        .Finite => {}
+    }
+    big_expm1(Big.from_unpacked(u).mul(Big.ln2())).to_ext(cw)
+}
+
+pub fn log2_big(xu: Unpacked) -> Big {
+    big_ln(Big.from_unpacked(xu)).div(Big.ln2())
+}
+
+pub fn ext_fyl2x_exact(y: Ext80, x: Ext80, cw: u16) -> Ext80 {
+    let yu = ext_unpack(y)
+    let xu = ext_unpack(x)
+    if yu.class is .Nan || xu.class is .Nan || (xu.neg && !(xu.class is .Zero)) {
+        return ext_indefinite()
+    }
+    match (xu.class, yu.class) {
+        (.Zero, .Zero) => return ext_indefinite()
+        (.Zero, _) => return ext_inf(!yu.neg)
+        (.Inf, .Zero) => return ext_indefinite()
+        (.Inf, _) => return ext_inf(yu.neg)
+        (_, .Inf) => {
+            if xu.exp == 0i32 && xu.sig == 0x8000_0000_0000_0000u64 { return ext_indefinite() }
+            return ext_inf(yu.neg != (xu.exp < 0i32))
+        }
+        _ => {}
+    }
+    if xu.sig == 0x8000_0000_0000_0000u64 {
+        if xu.exp == 0i32 { return ext_zero(yu.neg) }
+        if yu.class is .Zero { return ext_zero(yu.neg != (xu.exp < 0i32)) }
+        return ext_mul(y, ext_from_f64(xu.exp.to_f64()), cw)
+    }
+    if yu.class is .Zero { return ext_zero(yu.neg != (xu.exp < 0i32)) }
+    Big.from_unpacked(yu).mul(log2_big(xu)).to_ext(cw)
+}
+
+pub fn ext_fpatan_exact(y: Ext80, x: Ext80, cw: u16) -> Ext80 {
+    let yu = ext_unpack(y)
+    let xu = ext_unpack(x)
+    if yu.class is .Nan || xu.class is .Nan { return ext_indefinite() }
+    let pi = Big.pi()
+    let angle = match (yu.class, xu.class) {
+        (.Zero, _) => if !xu.neg { return ext_zero(yu.neg) } else { pi }
+        (_, .Zero) => pi.scale2(-1i32)
+        (.Inf, .Inf) => if xu.neg { pi.mul(Big.from_u64(3u64)).scale2(-2i32) } else { pi.scale2(-2i32) }
+        (.Inf, _) => pi.scale2(-1i32)
+        (_, .Inf) => if !xu.neg { return ext_zero(yu.neg) } else { pi }
+        _ => {
+            let a = Big.from_unpacked(Unpacked { neg: false, ..yu })
+            let b = Big.from_unpacked(Unpacked { neg: false, ..xu })
+            let first = if yu.exp < xu.exp || (yu.exp == xu.exp && yu.sig <= xu.sig) {
+                big_atan_unit(a.div(b))
+            } else {
+                pi.scale2(-1i32).sub(big_atan_unit(b.div(a)))
+            }
+            if xu.neg { pi.sub(first) } else { first }
+        }
+    }
+    if yu.neg { angle = angle.neg() }
+    angle.to_ext(cw)
+}
+
+pub fn ext_tan_exact(x: Ext80, cw: u16) -> Ext80 {
+    let u = ext_unpack(x)
+    match u.class {
+        .Zero => return x
+        .Nan | .Inf => return ext_indefinite()
+        .Finite => {
+            let r = Big.from_unpacked(u)
+            big_sin(r).div(big_cos(r)).to_ext(cw)
+        }
+    }
+}

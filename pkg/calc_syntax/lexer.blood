@@ -1,0 +1,342 @@
+namespace calc_syntax
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenKind {
+    Number
+    Str
+    Bool
+    Error
+    Ident
+    QuotedSheet
+    Plus
+    Minus
+    Star
+    Slash
+    Caret
+    Amp
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Percent
+    Hash
+    At
+    Colon
+    Comma
+    Semi
+    Bang
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Space
+    Eof
+    Bad
+}
+
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub start: u64
+    pub len: u64
+}
+
+pub fn Token.end(t: Token) -> u64 { t.start + t.len }
+
+pub fn Token.text(t: Token, src: str) -> str {
+    let b: [u8] = src
+    if t.start >= b.len || t.len == 0u64 { return "" }
+    let e = if t.start + t.len > b.len { b.len } else { t.start + t.len }
+    let out = std.bytes.Bytes.with_capacity(e - t.start)
+    out.push_bytes(b[t.start..e])
+    (try out.to_str()).ok() ?? ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct HighlightSpan {
+    pub start: u64
+    pub len: u64
+    pub role: HighlightRole
+}
+
+@derive(Copy, Eq, Show)
+pub enum HighlightRole {
+    Function
+    Ref
+    Name
+    Number
+    Text
+    Bool
+    Error
+    Operator
+    Punctuation
+    Whitespace
+    Bad
+}
+
+pub fn HighlightRole.name(r: HighlightRole) -> str {
+    match r {
+        .Function => "function"
+        .Ref => "ref"
+        .Name => "name"
+        .Number => "number"
+        .Text => "text"
+        .Bool => "bool"
+        .Error => "error"
+        .Operator => "operator"
+        .Punctuation => "punctuation"
+        .Whitespace => "whitespace"
+        .Bad => "bad"
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 92u8 || b >= 128u8
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 36u8
+}
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn is_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+/// Lossless tokenizer for Excel formulas (preserves whitespace tokens for coloring and intersection).
+pub fn tokenize(src: str) -> Vec<Token> {
+    let b: [u8] = src
+    let n = b.len
+    let out: Vec<Token> = Vec.with_capacity<Token>(n / 2u64 + 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if is_ws(ch) {
+            let s = i
+            while i < n && is_ws(b[i]) { i += 1u64 }
+            out.push(Token { kind: .Space, start: s, len: i - s })
+            continue
+        }
+        // Numbers: digits or leading '.' followed by digit
+        if is_digit(ch) || (ch == 46u8 && i + 1u64 < n && is_digit(b[i + 1u64])) {
+            let s = i
+            while i < n && is_digit(b[i]) { i += 1u64 }
+            if i < n && b[i] == 46u8 {
+                i += 1u64
+                while i < n && is_digit(b[i]) { i += 1u64 }
+            }
+            if i < n && (b[i] == 69u8 || b[i] == 101u8) {
+                let save = i
+                i += 1u64
+                if i < n && (b[i] == 43u8 || b[i] == 45u8) { i += 1u64 }
+                if i < n && is_digit(b[i]) {
+                    while i < n && is_digit(b[i]) { i += 1u64 }
+                } else {
+                    i = save
+                }
+            }
+            out.push(Token { kind: .Number, start: s, len: i - s })
+            continue
+        }
+        // Double-quoted string literal with "" escape
+        if ch == 34u8 {
+            let s = i
+            i += 1u64
+            while i < n {
+                if b[i] == 34u8 {
+                    i += 1u64
+                    if i < n && b[i] == 34u8 {
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            out.push(Token { kind: .Str, start: s, len: i - s })
+            continue
+        }
+        // Single-quoted sheet name with '' escape
+        if ch == 39u8 {
+            let s = i
+            i += 1u64
+            while i < n {
+                if b[i] == 39u8 {
+                    i += 1u64
+                    if i < n && b[i] == 39u8 {
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            out.push(Token { kind: .QuotedSheet, start: s, len: i - s })
+            continue
+        }
+        // Error literal (#DIV/0!, #N/A, #REF!, #VALUE!, #NAME?, #NUM!, #NULL!, #SPILL!, #CALC!, ...)
+        // or standalone spill postfix '#'
+        if ch == 35u8 {
+            let s = i
+            let j = i + 1u64
+            while j < n {
+                let c = b[j]
+                if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+                    || c == 47u8 || c == 95u8 || c == 33u8 || c == 63u8 {
+                    j += 1u64
+                    if c == 33u8 || c == 63u8 { break }
+                } else {
+                    break
+                }
+            }
+            if j > i + 1u64 {
+                let cand = Token { kind: .Error, start: s, len: j - s }
+                let txt = cand.text(src)
+                if calc_value.ExcelError.from_spelling(txt) is .Some(_) {
+                    out.push(cand)
+                    i = j
+                    continue
+                }
+            }
+            out.push(Token { kind: .Hash, start: s, len: 1u64 })
+            i += 1u64
+            continue
+        }
+        // Identifier / cell ref / TRUE / FALSE (also allow leading '$' for absolute refs)
+        if ch == 36u8 || is_ident_start(ch) {
+            let s = i
+            i += 1u64
+            while i < n && is_ident_cont(b[i]) { i += 1u64 }
+            let tok = Token { kind: .Ident, start: s, len: i - s }
+            let txt = tok.text(src)
+            if calc_value.ascii_eq_ci(txt, "TRUE") || calc_value.ascii_eq_ci(txt, "FALSE") {
+                out.push(Token { kind: .Bool, start: s, len: i - s })
+            } else {
+                out.push(tok)
+            }
+            continue
+        }
+        // Multi-char operators
+        if ch == 60u8 { // '<'
+            if i + 1u64 < n && b[i + 1u64] == 62u8 {
+                out.push(Token { kind: .Ne, start: i, len: 2u64 }); i += 2u64; continue
+            }
+            if i + 1u64 < n && b[i + 1u64] == 61u8 {
+                out.push(Token { kind: .Le, start: i, len: 2u64 }); i += 2u64; continue
+            }
+            out.push(Token { kind: .Lt, start: i, len: 1u64 }); i += 1u64; continue
+        }
+        if ch == 62u8 { // '>'
+            if i + 1u64 < n && b[i + 1u64] == 61u8 {
+                out.push(Token { kind: .Ge, start: i, len: 2u64 }); i += 2u64; continue
+            }
+            out.push(Token { kind: .Gt, start: i, len: 1u64 }); i += 1u64; continue
+        }
+        let kind: TokenKind = match ch {
+            43u8 => .Plus
+            45u8 => .Minus
+            42u8 => .Star
+            47u8 => .Slash
+            94u8 => .Caret
+            38u8 => .Amp
+            61u8 => .Eq
+            37u8 => .Percent
+            64u8 => .At
+            58u8 => .Colon
+            44u8 => .Comma
+            59u8 => .Semi
+            33u8 => .Bang
+            40u8 => .LParen
+            41u8 => .RParen
+            123u8 => .LBrace
+            125u8 => .RBrace
+            91u8 => .LBracket
+            93u8 => .RBracket
+            _ => .Bad
+        }
+        out.push(Token { kind, start: i, len: 1u64 })
+        i += 1u64
+    }
+    out.push(Token { kind: .Eof, start: n, len: 0u64 })
+    out
+}
+
+/// Unquotes an Excel double-quoted string literal (`""` -> `"`).
+pub fn unquote_string(raw: str) -> str {
+    let b: [u8] = raw
+    if b.len < 2u64 || b[0u64] != 34u8 { return raw.clone() }
+    let end = if b[b.len - 1u64] == 34u8 { b.len - 1u64 } else { b.len }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 1u64
+    while i < end {
+        out.push_byte(b[i])
+        if b[i] == 34u8 && i + 1u64 < end && b[i + 1u64] == 34u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Unquotes a single-quoted sheet name (`''` -> `'`).
+pub fn unquote_sheet(raw: str) -> str {
+    let b: [u8] = raw
+    if b.len < 2u64 || b[0u64] != 39u8 { return raw.clone() }
+    let end = if b[b.len - 1u64] == 39u8 { b.len - 1u64 } else { b.len }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 1u64
+    while i < end {
+        out.push_byte(b[i])
+        if b[i] == 39u8 && i + 1u64 < end && b[i + 1u64] == 39u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Returns syntax-highlighting spans for a formula string (for Formula Bar & `dna_highlight`).
+pub fn highlight(src: str) -> Vec<HighlightSpan> {
+    let toks = tokenize(src)
+    let out: Vec<HighlightSpan> = Vec.with_capacity<HighlightSpan>(toks.len())
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t = toks[i]
+        if t.kind is .Eof { break }
+        let role: HighlightRole = match t.kind {
+            .Number => .Number
+            .Str => .Text
+            .Bool => .Bool
+            .Error => .Error
+            .Space => .Whitespace
+            .QuotedSheet => .Ref
+            .Ident => {
+                // Next non-space token '(' => Function call
+                let j = i + 1u64
+                while j < n && toks[j].kind is .Space { j += 1u64 }
+                if j < n && toks[j].kind is .LParen {
+                    .Function
+                } else {
+                    let txt = t.text(src)
+                    if calc_value.parse_a1(txt) is .Some(_) { .Ref }
+                    else { .Name }
+                }
+            }
+            .Plus | .Minus | .Star | .Slash | .Caret | .Amp | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .Percent | .Hash | .At | .Colon => .Operator
+            .LParen | .RParen | .LBrace | .RBrace | .LBracket | .RBracket | .Comma | .Semi | .Bang => .Punctuation
+            .Bad => .Bad
+            .Eof => .Whitespace
+        }
+        out.push(HighlightSpan { start: t.start, len: t.len, role })
+        i += 1u64
+    }
+    out
+}

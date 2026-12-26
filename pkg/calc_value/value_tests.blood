@@ -1,0 +1,43 @@
+namespace calc_value
+
+test "grid bounds and A1 notation" {
+    let sh = SheetId.new(1u32)
+    let k = try CellKey.new(sh, 1048576u32, 16384u32)
+    assert k is .Ok(_)
+    assert col_to_letters(1u32) == "A"
+    assert col_to_letters(26u32) == "Z"
+    assert col_to_letters(27u32) == "AA"
+    assert col_to_letters(16384u32) == "XFD"
+    assert format_a1(1048576u32, 16384u32) == "XFD1048576"
+    assert parse_a1("$$XFD$$1048576") is .Some((1048576u32, 16384u32, true, true))
+    assert parse_a1("XFE1") is .None
+    assert parse_a1("A0") is .None
+    assert parse_a1("A1048577") is .None
+    let full = GridArea.full_sheet(sh)
+    assert full.cell_count() == MAX_SHEET_CELLS
+}
+
+test "date serial 1900 Lotus leap bug and 1904" {
+    assert ymd_to_serial(1900i32, 1i32, 1i32, .System1900) == .Ok(1i64)
+    assert ymd_to_serial(1900i32, 2i32, 28i32, .System1900) == .Ok(59i64)
+    assert ymd_to_serial(1900i32, 2i32, 29i32, .System1900) == .Ok(60i64)
+    assert ymd_to_serial(1900i32, 3i32, 1i32, .System1900) == .Ok(61i64)
+    assert serial_to_ymd(60i64, .System1900) == .Ok((1900i32, 2i32, 29i32))
+    assert serial_to_ymd(61i64, .System1900) == .Ok((1900i32, 3i32, 1i32))
+    assert ymd_to_serial(1904i32, 1i32, 1i32, .System1904) == .Ok(0i64)
+    assert ymd_to_serial(2026i32, 12i32, 26i32, .System1900) == .Ok(46382i64)
+    assert serial_to_ymd(46382i64, .System1900) == .Ok((2026i32, 12i32, 26i32))
+}
+
+test "error codes, case folding, and value ordering" {
+    assert ExcelError.Div0.code() == 2007i32
+    assert ExcelError.from_spelling("#div/0!") is .Some(.Div0)
+    assert excel_eq_ci("Hello", "HELLO")
+    assert excel_eq_ci("Café", "café")
+    assert utf16_len("A😀B") == 4u64
+    assert truncate_utf16("A😀B", 2u64) == "A"
+    assert truncate_utf16("A😀B", 3u64) == "A😀"
+    assert excel_compare(val_num(10.0), val_text("2")) == .Ok(.Less)
+    assert excel_compare(val_text("z"), val_bool(false)) == .Ok(.Less)
+    assert excel_compare(val_empty(), val_num(0.0)) == .Ok(.Equal)
+}

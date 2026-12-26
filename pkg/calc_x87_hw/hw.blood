@@ -1,0 +1,82 @@
+namespace calc_x87_hw
+
+/// Audited C shim binding for hardware x87 instructions (x86/x86-64 only).
+/// Includes Review PR-4A fixes: `fnclex` before `fldcw` restore and `fptan` C2=1 guard.
+extern service X87Hw {
+    fn supported() -> i32 = "bc_x87_supported"
+    fn add_f64(a: f64, b: f64, cw: u16) -> f64 = "bc_x87_add_f64"
+    fn sub_f64(a: f64, b: f64, cw: u16) -> f64 = "bc_x87_sub_f64"
+    fn mul_f64(a: f64, b: f64, cw: u16) -> f64 = "bc_x87_mul_f64"
+    fn div_f64(a: f64, b: f64, cw: u16) -> f64 = "bc_x87_div_f64"
+    fn sqrt_f64(x: f64, cw: u16) -> f64 = "bc_x87_sqrt_f64"
+    fn ext_add_raw(@ptr a: [u8], @ptr b: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_add"
+    fn ext_sub_raw(@ptr a: [u8], @ptr b: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_sub"
+    fn ext_mul_raw(@ptr a: [u8], @ptr b: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_mul"
+    fn ext_div_raw(@ptr a: [u8], @ptr b: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_div"
+    fn ext_sqrt_raw(@ptr x: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_sqrt"
+    fn ext_rndint_raw(@ptr x: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_rndint"
+    fn ext_scale_raw(@ptr x: [u8], @ptr k: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_scale"
+    fn ext_f2xm1_raw(@ptr x: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_f2xm1"
+    fn ext_fyl2x_raw(@ptr y: [u8], @ptr x: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_fyl2x"
+    fn ext_fpatan_raw(@ptr y: [u8], @ptr x: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_fpatan"
+    fn ext_tan_raw(@ptr x: [u8], cw: u16, @ptr mut out: [u8]) = "bc_x87_ext_tan"
+    fn ext_to_f64_raw(@ptr x: [u8], cw: u16) -> f64 = "bc_x87_ext_to_f64"
+}
+
+fn ext_to_bytes(x: calc_soft87.Ext80) -> [u8; 10] {
+    [x.b0, x.b1, x.b2, x.b3, x.b4, x.b5, x.b6, x.b7, x.b8, x.b9]
+}
+
+fn ext_from_bytes(b: [u8; 10]) -> calc_soft87.Ext80 {
+    calc_soft87.Ext80 { b0: b[0u64], b1: b[1u64], b2: b[2u64], b3: b[3u64], b4: b[4u64], b5: b[5u64], b6: b[6u64], b7: b[7u64], b8: b[8u64], b9: b[9u64] }
+}
+
+pub fn hw_supported() -> bool needs { X87Hw } {
+    X87Hw.supported() != 0i32
+}
+
+pub fn hw_ext_f2xm1(x: calc_soft87.Ext80, cw: u16) -> calc_soft87.Ext80 needs { X87Hw } {
+    let xb = ext_to_bytes(x)
+    let out: [u8; 10] = [0u8; 10]
+    X87Hw.ext_f2xm1_raw(xb, cw, mut out)
+    ext_from_bytes(out)
+}
+
+pub fn hw_ext_fyl2x(y: calc_soft87.Ext80, x: calc_soft87.Ext80, cw: u16) -> calc_soft87.Ext80 needs { X87Hw } {
+    let yb = ext_to_bytes(y)
+    let xb = ext_to_bytes(x)
+    let out: [u8; 10] = [0u8; 10]
+    X87Hw.ext_fyl2x_raw(yb, xb, cw, mut out)
+    ext_from_bytes(out)
+}
+
+pub fn hw_ext_fpatan(y: calc_soft87.Ext80, x: calc_soft87.Ext80, cw: u16) -> calc_soft87.Ext80 needs { X87Hw } {
+    let yb = ext_to_bytes(y)
+    let xb = ext_to_bytes(x)
+    let out: [u8; 10] = [0u8; 10]
+    X87Hw.ext_fpatan_raw(yb, xb, cw, mut out)
+    ext_from_bytes(out)
+}
+
+pub fn hw_ext_tan(x: calc_soft87.Ext80, cw: u16) -> calc_soft87.Ext80 needs { X87Hw } {
+    let xb = ext_to_bytes(x)
+    let out: [u8; 10] = [0u8; 10]
+    X87Hw.ext_tan_raw(xb, cw, mut out)
+    ext_from_bytes(out)
+}
+
+test "hardware x87 shim responds on x86_64" {
+    provide { X87Hw } {
+        assert hw_supported()
+        let x = calc_soft87.ext_from_f64(0.5)
+        let hw_r = hw_ext_f2xm1(x, calc_soft87.CW_PC64_RN)
+        let sw_r = calc_soft87.op_f2xm1(x, calc_soft87.CW_PC64_RN, .Amd)
+        let hf = calc_soft87.ext_to_f64(hw_r, calc_soft87.CW_PC64_RN)
+        let sf = calc_soft87.ext_to_f64(sw_r, calc_soft87.CW_PC64_RN)
+        assert (hf - sf).abs() < 1.0e-15
+        // PR-4A: fptan C2=1 guard returns QNaN for |x| >= 2^63 instead of corrupting stack
+        let huge = calc_soft87.ext_from_f64(1.0e20)
+        let tr = hw_ext_tan(huge, calc_soft87.CW_PC64_RN)
+        assert calc_soft87.ext_to_f64(tr, calc_soft87.CW_PC64_RN).is_nan()
+    }
+}

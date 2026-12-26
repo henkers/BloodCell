@@ -1,0 +1,465 @@
+namespace calc_func
+
+// Date/Time and Financial Excel functions (host clock injected through FuncEnv — zero ambient clock!).
+
+fn date_part(serial: f64, sys: calc_value.DateSystem) -> Result<(i32, i32, i32), calc_value.ExcelError> {
+    if serial < 0.0 || !serial.is_finite() { return .Err(.Num) }
+    calc_value.serial_to_ymd(serial.floor().to_i64(), sys)
+}
+
+fn time_hms(serial: f64) -> Result<(i32, i32, i32), calc_value.ExcelError> {
+    if serial < 0.0 || !serial.is_finite() { return .Err(.Num) }
+    let frac = serial - serial.floor()
+    let total_sec = (frac * 86400.0 + 0.5).floor().to_i64() % 86400i64
+    let h = (total_sec / 3600i64).to_i32()
+    let m = ((total_sec % 3600i64) / 60i64).to_i32()
+    let s = (total_sec % 60i64).to_i32()
+    .Ok((h, m, s))
+}
+
+fn parse_simple_date(s: str, sys: calc_value.DateSystem) -> Option<i64> {
+    let trimmed = s.trim()
+    let b: [u8] = trimmed
+    // Accept ISO YYYY-MM-DD or YYYY/MM/DD
+    if b.len >= 8u64 && (b[4u64] == 45u8 || b[4u64] == 47u8) {
+        let sep = b[4u64]
+        let i: u64 = 5u64
+        while i < b.len && b[i] != sep { i += 1u64 }
+        if i >= b.len { return .None }
+        let ys = slice_str(trimmed, 0u64, 4u64)
+        let ms = slice_str(trimmed, 5u64, i)
+        let ds = slice_str(trimmed, i + 1u64, b.len)
+        let y = std.num.parse_i32(ys) catch { _ => return .None }
+        let m = std.num.parse_i32(ms) catch { _ => return .None }
+        let d = std.num.parse_i32(ds) catch { _ => return .None }
+        if m < 1i32 || m > 12i32 || d < 1i32 || d > calc_value.days_in_month(y, m) { return .None }
+        return calc_value.ymd_to_serial(y, m, d, sys).ok()
+    }
+    .None
+}
+
+fn slice_str(s: str, start: u64, end: u64) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(b[start..end])
+    (try out.to_str()).ok() ?? ""
+}
+
+fn weekday_sun0(serial: i64, sys: calc_value.DateSystem) -> i32 {
+    // serial 1 (1900-01-01) was Monday=1 (with Lotus bug: serial 0 is Sat=6); 1904-01-01 was Friday=5
+    let unix_day = match sys {
+        .System1900 => if serial < 60i64 { serial - 25568i64 } else { serial - 25569i64 }
+        .System1904 => serial - 24107i64
+    }
+    // Unix day 0 (1970-01-01) was Thursday=4
+    calc_value.rem_euclid_i64(unix_day + 4i64, 7i64).to_i32()
+}
+
+fn is_weekend_mask(wd_mon0: i32, mask: i64) -> bool {
+    // Standard Excel weekend codes: 1=Sat/Sun, 2=Sun/Mon, ..., 7=Fri/Sat, 11=Sun..17=Sat
+    match mask {
+        1i64 => wd_mon0 == 5i32 || wd_mon0 == 6i32
+        2i64 => wd_mon0 == 6i32 || wd_mon0 == 0i32
+        3i64 => wd_mon0 == 0i32 || wd_mon0 == 1i32
+        4i64 => wd_mon0 == 1i32 || wd_mon0 == 2i32
+        5i64 => wd_mon0 == 2i32 || wd_mon0 == 3i32
+        6i64 => wd_mon0 == 3i32 || wd_mon0 == 4i32
+        7i64 => wd_mon0 == 4i32 || wd_mon0 == 5i32
+        11i64 => wd_mon0 == 6i32
+        12i64 => wd_mon0 == 0i32
+        13i64 => wd_mon0 == 1i32
+        14i64 => wd_mon0 == 2i32
+        15i64 => wd_mon0 == 3i32
+        16i64 => wd_mon0 == 4i32
+        17i64 => wd_mon0 == 5i32
+        _ => false
+    }
+}
+
+fn pmt_calc(rate: f64, nper: f64, pv: f64, fv: f64, typ: f64) -> Result<f64, calc_value.ExcelError> {
+    if nper == 0.0 { return .Err(.Num) }
+    if rate == 0.0 { return calc_value.checked_number(-(pv + fv) / nper) }
+    let r1 = 1.0 + rate
+    let pvif = std.f64.pow(r1, nper)
+    let denom = (1.0 + rate * typ) * (pvif - 1.0)
+    if denom == 0.0 { return .Err(.Div0) }
+    calc_value.checked_number(-rate * (pv * pvif + fv) / denom)
+}
+
+fn fv_calc(rate: f64, nper: f64, pmt: f64, pv: f64, typ: f64) -> Result<f64, calc_value.ExcelError> {
+    if rate == 0.0 { return calc_value.checked_number(-(pv + pmt * nper)) }
+    let pvif = std.f64.pow(1.0 + rate, nper)
+    calc_value.checked_number(-(pv * pvif + pmt * (1.0 + rate * typ) * (pvif - 1.0) / rate))
+}
+
+fn pv_calc(rate: f64, nper: f64, pmt: f64, fv: f64, typ: f64) -> Result<f64, calc_value.ExcelError> {
+    if rate == 0.0 { return calc_value.checked_number(-(fv + pmt * nper)) }
+    let pvif = std.f64.pow(1.0 + rate, nper)
+    calc_value.checked_number(-(fv + pmt * (1.0 + rate * typ) * (pvif - 1.0) / rate) / pvif)
+}
+
+fn npv_of(rate: f64, cfs: [f64]) -> Result<f64, calc_value.ExcelError> {
+    if rate <= -1.0 { return .Err(.Div0) }
+    let sum = 0.0
+    let factor = 1.0 + rate
+    let denom = factor
+    for cf in cfs {
+        sum = sum + cf / denom
+        denom = denom * factor
+    }
+    calc_value.checked_number(sum)
+}
+
+fn irr_npv(r: f64, cfs: [f64]) -> Option<f64> {
+    if r <= -1.0 { return .None }
+    let s = 0.0
+    let d = 1.0
+    for cf in cfs { s = s + cf / d; d = d * (1.0 + r) }
+    if s.is_finite() { .Some(s) } else { .None }
+}
+
+fn xnpv_of(rate: f64, cfs: [f64], dates: [f64]) -> Result<f64, calc_value.ExcelError> {
+    if rate <= -1.0 || cfs.len == 0u64 { return .Err(.Num) }
+    let d0 = dates[0u64]
+    let sum = 0.0
+    for i in 0u64..cfs.len {
+        let dt = (dates[i] - d0) / 365.0
+        sum = sum + cfs[i] / std.f64.pow(1.0 + rate, dt)
+    }
+    calc_value.checked_number(sum)
+}
+
+pub fn eval_datetime_fin(name: str, args: [calc_value.CellValue], mut env: FuncEnv) -> Option<calc_value.CellValue> {
+    let sys = env.date_sys
+    match name {
+        "TODAY" => { env.volatile_hit = true; .Some(calc_value.val_num(env.today_serial.to_f64())) }
+        "NOW" => { env.volatile_hit = true; .Some(calc_value.val_num(env.today_serial.to_f64() + env.now_fraction)) }
+        "DATE" => {
+            if args.len != 3u64 { return .Some(.Error { e: .Value }) }
+            let y = match to_int(args[0u64]) { .Ok(v) => v.to_i32(), .Err(e) => return .Some(.Error { e }) }
+            let m = match to_int(args[1u64]) { .Ok(v) => v.to_i32(), .Err(e) => return .Some(.Error { e }) }
+            let d = match to_int(args[2u64]) { .Ok(v) => v.to_i32(), .Err(e) => return .Some(.Error { e }) }
+            .Some(match calc_value.ymd_to_serial(y, m, d, sys) { .Ok(s) => calc_value.val_num(s.to_f64()), .Err(e) => .Error { e } })
+        }
+        "TIME" => {
+            if args.len != 3u64 { return .Some(.Error { e: .Value }) }
+            let h = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let m = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let s = match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let tot = h * 3600i64 + m * 60i64 + s
+            if tot < 0i64 { return .Some(.Error { e: .Num }) }
+            .Some(calc_value.val_num((tot % 86400i64).to_f64() / 86400.0))
+        }
+        "YEAR" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match date_part(sn, sys) { .Ok((y, _, _)) => calc_value.val_num(y.to_f64()), .Err(e) => .Error { e } })
+        }
+        "MONTH" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match date_part(sn, sys) { .Ok((_, m, _)) => calc_value.val_num(m.to_f64()), .Err(e) => .Error { e } })
+        }
+        "DAY" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match date_part(sn, sys) { .Ok((_, _, d)) => calc_value.val_num(d.to_f64()), .Err(e) => .Error { e } })
+        }
+        "HOUR" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match time_hms(sn) { .Ok((h, _, _)) => calc_value.val_num(h.to_f64()), .Err(e) => .Error { e } })
+        }
+        "MINUTE" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match time_hms(sn) { .Ok((_, m, _)) => calc_value.val_num(m.to_f64()), .Err(e) => .Error { e } })
+        }
+        "SECOND" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match time_hms(sn) { .Ok((_, _, s)) => calc_value.val_num(s.to_f64()), .Err(e) => .Error { e } })
+        }
+        "WEEKDAY" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if sn < 0i64 { return .Some(.Error { e: .Num }) }
+            let rt = if args.len == 2u64 { match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            let sun0 = weekday_sun0(sn, sys)
+            let res = match rt {
+                1i64 => sun0 + 1i32
+                2i64 => ((sun0 + 6i32) % 7i32) + 1i32
+                3i64 => (sun0 + 6i32) % 7i32
+                11i64 => ((sun0 + 6i32) % 7i32) + 1i32
+                12i64 => ((sun0 + 5i32) % 7i32) + 1i32
+                13i64 => ((sun0 + 4i32) % 7i32) + 1i32
+                14i64 => ((sun0 + 3i32) % 7i32) + 1i32
+                15i64 => ((sun0 + 2i32) % 7i32) + 1i32
+                16i64 => ((sun0 + 1i32) % 7i32) + 1i32
+                17i64 => sun0 + 1i32
+                _ => return .Some(.Error { e: .Num })
+            }
+            .Some(calc_value.val_num(res.to_f64()))
+        }
+        "DAYS" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let end_d = match to_num(args[0u64]) { .Ok(v) => v.floor(), .Err(e) => return .Some(.Error { e }) }
+            let start_d = match to_num(args[1u64]) { .Ok(v) => v.floor(), .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_num(end_d - start_d))
+        }
+        "EDATE" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let mo = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let (y, m, d) = match date_part(sn, sys) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+            let tm = (y.to_i64() - 1900i64) * 12i64 + (m.to_i64() - 1i64) + mo
+            let ny = (1900i64 + calc_value.div_euclid_i64(tm, 12i64)).to_i32()
+            let nm = (calc_value.rem_euclid_i64(tm, 12i64) + 1i64).to_i32()
+            let dim = calc_value.days_in_month(ny, nm)
+            let nd = if d > dim { dim } else { d }
+            .Some(match calc_value.ymd_to_serial(ny, nm, nd, sys) { .Ok(s) => calc_value.val_num(s.to_f64()), .Err(e) => .Error { e } })
+        }
+        "EOMONTH" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let sn = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let mo = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let (y, m, _) = match date_part(sn, sys) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+            let tm = (y.to_i64() - 1900i64) * 12i64 + (m.to_i64() - 1i64) + mo
+            let ny = (1900i64 + calc_value.div_euclid_i64(tm, 12i64)).to_i32()
+            let nm = (calc_value.rem_euclid_i64(tm, 12i64) + 1i64).to_i32()
+            let nd = calc_value.days_in_month(ny, nm)
+            .Some(match calc_value.ymd_to_serial(ny, nm, nd, sys) { .Ok(s) => calc_value.val_num(s.to_f64()), .Err(e) => .Error { e } })
+        }
+        "DATEVALUE" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            match parse_simple_date(s, sys) {
+                .Some(sn) => .Some(calc_value.val_num(sn.to_f64()))
+                .None => .Some(.Error { e: .Value })
+            }
+        }
+        "NETWORKDAYS" | "NETWORKDAYS.INTL" => {
+            if args.len < 2u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
+            let d1 = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let d2 = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let mask: i64 = if name == "NETWORKDAYS.INTL" && args.len >= 3u64 && !(args[2u64] is .Missing) {
+                match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            } else { 1i64 }
+            let hol_idx = if name == "NETWORKDAYS.INTL" { 3u64 } else { 2u64 }
+            let hols: Vec<i64> = []
+            if args.len > hol_idx && !(args[hol_idx] is .Missing) {
+                for c in flatten_values(args[hol_idx]) {
+                    if c is .Number { v } { hols.push(v.floor().to_i64()) }
+                }
+            }
+            let sign: i64 = if d1 <= d2 { 1i64 } else { -1i64 }
+            let lo = if d1 <= d2 { d1 } else { d2 }
+            let hi = if d1 <= d2 { d2 } else { d1 }
+            // Cap loop for sanity against extreme serial ranges
+            if hi - lo > 400_000i64 { return .Some(.Error { e: .Num }) }
+            let count: i64 = 0i64
+            let d = lo
+            while d <= hi {
+                let wd_mon0 = (weekday_sun0(d, sys) + 6i32) % 7i32
+                if !is_weekend_mask(wd_mon0, mask) {
+                    let is_hol = false
+                    for h in hols { if h == d { is_hol = true; break } }
+                    if !is_hol { count += 1i64 }
+                }
+                d += 1i64
+            }
+            .Some(calc_value.val_num((count * sign).to_f64()))
+        }
+        "YEARFRAC" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let d1 = match to_num(args[0u64]) { .Ok(v) => v.floor().to_i64(), .Err(e) => return .Some(.Error { e }) }
+            let d2 = match to_num(args[1u64]) { .Ok(v) => v.floor().to_i64(), .Err(e) => return .Some(.Error { e }) }
+            let basis = if args.len == 3u64 { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            let lo = if d1 <= d2 { d1 } else { d2 }
+            let hi = if d1 <= d2 { d2 } else { d1 }
+            let diff = (hi - lo).to_f64()
+            let yf = match basis {
+                2i64 => diff / 360.0
+                3i64 => diff / 365.0
+                0i64 | 4i64 => {
+                    let (y1, m1, day1) = match calc_value.serial_to_ymd(lo, sys) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+                    let (y2, m2, day2) = match calc_value.serial_to_ymd(hi, sys) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+                    let dd1 = if day1 == 31i32 { 30i32 } else { day1 }
+                    let dd2 = if day2 == 31i32 && (basis == 4i64 || dd1 == 30i32) { 30i32 } else { day2 }
+                    ((y2 - y1) * 360i32 + (m2 - m1) * 30i32 + (dd2 - dd1)).to_f64() / 360.0
+                }
+                1i64 => {
+                    let (y1, _, _) = match calc_value.serial_to_ymd(lo, sys) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+                    let (y2, _, _) = match calc_value.serial_to_ymd(hi, sys) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+                    let years = (y2 - y1 + 1i32).to_f64()
+                    let tot: f64 = 0.0
+                    let yy = y1
+                    while yy <= y2 { tot = tot + (if calc_value.is_leap_year(yy) { 366.0 } else { 365.0 }); yy += 1i32 }
+                    diff / (tot / years)
+                }
+                _ => return .Some(.Error { e: .Num })
+            }
+            .Some(calc_value.val_num(yf))
+        }
+        "PMT" => {
+            if args.len < 3u64 || args.len > 5u64 { return .Some(.Error { e: .Value }) }
+            let r = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let n = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pv = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let fv = if args.len >= 4u64 && !(args[3u64] is .Missing) { match to_num(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            let tp = if args.len == 5u64 && !(args[4u64] is .Missing) { match to_num(args[4u64]) { .Ok(v) => if v != 0.0 { 1.0 } else { 0.0 }, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            .Some(match pmt_calc(r, n, pv, fv, tp) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "FV" => {
+            if args.len < 3u64 || args.len > 5u64 { return .Some(.Error { e: .Value }) }
+            let r = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let n = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pmt = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pv = if args.len >= 4u64 && !(args[3u64] is .Missing) { match to_num(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            let tp = if args.len == 5u64 && !(args[4u64] is .Missing) { match to_num(args[4u64]) { .Ok(v) => if v != 0.0 { 1.0 } else { 0.0 }, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            .Some(match fv_calc(r, n, pmt, pv, tp) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "PV" => {
+            if args.len < 3u64 || args.len > 5u64 { return .Some(.Error { e: .Value }) }
+            let r = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let n = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pmt = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let fv = if args.len >= 4u64 && !(args[3u64] is .Missing) { match to_num(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            let tp = if args.len == 5u64 && !(args[4u64] is .Missing) { match to_num(args[4u64]) { .Ok(v) => if v != 0.0 { 1.0 } else { 0.0 }, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            .Some(match pv_calc(r, n, pmt, fv, tp) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "NPER" => {
+            if args.len < 3u64 || args.len > 5u64 { return .Some(.Error { e: .Value }) }
+            let r = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pmt = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pv = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let fv = if args.len >= 4u64 && !(args[3u64] is .Missing) { match to_num(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            let tp = if args.len == 5u64 && !(args[4u64] is .Missing) { match to_num(args[4u64]) { .Ok(v) => if v != 0.0 { 1.0 } else { 0.0 }, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            if r == 0.0 {
+                if pmt == 0.0 { return .Some(.Error { e: .Div0 }) }
+                return .Some(calc_value.val_num(-(pv + fv) / pmt))
+            }
+            let z = pmt * (1.0 + r * tp) / r
+            let ratio = (z - fv) / (pv + z)
+            if ratio <= 0.0 || !ratio.is_finite() { return .Some(.Error { e: .Num }) }
+            .Some(calc_value.val_num(calc_soft87.excel_log(ratio, env.mode) / calc_soft87.excel_log(1.0 + r, env.mode)))
+        }
+        "RATE" => {
+            if args.len < 3u64 || args.len > 6u64 { return .Some(.Error { e: .Value }) }
+            let nper = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pmt = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pv = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let fv = if args.len >= 4u64 && !(args[3u64] is .Missing) { match to_num(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            let tp = if args.len >= 5u64 && !(args[4u64] is .Missing) { match to_num(args[4u64]) { .Ok(v) => if v != 0.0 { 1.0 } else { 0.0 }, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            let guess = if args.len == 6u64 && !(args[5u64] is .Missing) { match to_num(args[5u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.1 }
+            // Secant solver matching Excel's convergence tolerance
+            let x0 = guess
+            let x1 = if guess != 0.0 { guess * 1.01 } else { 0.01 }
+            let f0 = fv_calc(x0, nper, pmt, pv, tp).ok() ?? { return .Some(.Error { e: .Num }) }
+            let f1 = fv_calc(x1, nper, pmt, pv, tp).ok() ?? { return .Some(.Error { e: .Num }) }
+            for _ in 0u32..100u32 {
+                if f1.abs() < 1.0e-10 { return .Some(calc_value.val_num(x1)) }
+                let df = f1 - f0
+                if df == 0.0 { break }
+                let x2 = x1 - f1 * (x1 - x0) / df
+                if !x2.is_finite() || x2 <= -1.0 { break }
+                let f2 = fv_calc(x2, nper, pmt, pv, tp).ok() ?? { break }
+                if (x2 - x1).abs() < 1.0e-12 && f2.abs() < 1.0e-7 {
+                    return .Some(calc_value.val_num(x2))
+                }
+                x0 = x1; f0 = f1
+                x1 = x2; f1 = f2
+            }
+            .Some(.Error { e: .Num })
+        }
+        "NPV" => {
+            if args.len < 2u64 { return .Some(.Error { e: .Value }) }
+            let r = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let cfs = match collect_numbers(args[1u64..args.len], false) { .Ok(xs) => xs, .Err(e) => return .Some(.Error { e }) }
+            .Some(match npv_of(r, cfs.view_of()) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "IRR" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let cfs = match collect_range_numbers(args[0u64], false) { .Ok(xs) => xs, .Err(e) => return .Some(.Error { e }) }
+            if cfs.len() == 0u64 { return .Some(.Error { e: .Num }) }
+            let guess = if args.len == 2u64 { match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.1 }
+            let r0 = guess
+            let r1 = guess + 0.001
+            let .Some(f0) = irr_npv(r0, cfs.view_of()) else { return .Some(.Error { e: .Num }) }
+            let .Some(f1) = irr_npv(r1, cfs.view_of()) else { return .Some(.Error { e: .Num }) }
+            for _ in 0u32..100u32 {
+                if f1.abs() < 1.0e-10 { return .Some(calc_value.val_num(r1)) }
+                let df = f1 - f0
+                if df == 0.0 { break }
+                let r2 = r1 - f1 * (r1 - r0) / df
+                let .Some(f2) = irr_npv(r2, cfs.view_of()) else { break }
+                if (r2 - r1).abs() < 1.0e-10 && f2.abs() < 1.0e-7 { return .Some(calc_value.val_num(r2)) }
+                r0 = r1; f0 = f1; r1 = r2; f1 = f2
+            }
+            .Some(.Error { e: .Num })
+        }
+        "XNPV" => {
+            if args.len != 3u64 { return .Some(.Error { e: .Value }) }
+            let r = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let cfs = match collect_range_numbers(args[1u64], false) { .Ok(xs) => xs, .Err(e) => return .Some(.Error { e }) }
+            let dates = match collect_range_numbers(args[2u64], false) { .Ok(xs) => xs, .Err(e) => return .Some(.Error { e }) }
+            if cfs.len() != dates.len() || cfs.len() == 0u64 { return .Some(.Error { e: .Num }) }
+            .Some(match xnpv_of(r, cfs.view_of(), dates.view_of()) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "XIRR" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let cfs = match collect_range_numbers(args[0u64], false) { .Ok(xs) => xs, .Err(e) => return .Some(.Error { e }) }
+            let dates = match collect_range_numbers(args[1u64], false) { .Ok(xs) => xs, .Err(e) => return .Some(.Error { e }) }
+            if cfs.len() != dates.len() || cfs.len() == 0u64 { return .Some(.Error { e: .Num }) }
+            let guess = if args.len == 3u64 { match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.1 }
+            let r0 = guess
+            let r1 = guess + 0.001
+            let .Some(f0) = xnpv_of(r0, cfs.view_of(), dates.view_of()).ok() else { return .Some(.Error { e: .Num }) }
+            let .Some(f1) = xnpv_of(r1, cfs.view_of(), dates.view_of()).ok() else { return .Some(.Error { e: .Num }) }
+            for _ in 0u32..100u32 {
+                if f1.abs() < 1.0e-10 { return .Some(calc_value.val_num(r1)) }
+                let df = f1 - f0
+                if df == 0.0 { break }
+                let r2 = r1 - f1 * (r1 - r0) / df
+                let .Some(f2) = xnpv_of(r2, cfs.view_of(), dates.view_of()).ok() else { break }
+                if (r2 - r1).abs() < 1.0e-10 && f2.abs() < 1.0e-7 { return .Some(calc_value.val_num(r2)) }
+                r0 = r1; f0 = f1; r1 = r2; f1 = f2
+            }
+            .Some(.Error { e: .Num })
+        }
+        "SLN" => {
+            if args.len != 3u64 { return .Some(.Error { e: .Value }) }
+            let cost = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let salv = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let life = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if life == 0.0 { return .Some(.Error { e: .Div0 }) }
+            .Some(calc_value.val_num((cost - salv) / life))
+        }
+        "SYD" => {
+            if args.len != 4u64 { return .Some(.Error { e: .Value }) }
+            let cost = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let salv = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let life = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let per = match to_num(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if life <= 0.0 || per <= 0.0 || per > life { return .Some(.Error { e: .Num }) }
+            .Some(calc_value.val_num((cost - salv) * (life - per + 1.0) * 2.0 / (life * (life + 1.0))))
+        }
+        "EFFECT" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let nom = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let npery = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if nom <= 0.0 || npery < 1i64 { return .Some(.Error { e: .Num }) }
+            let nf = npery.to_f64()
+            .Some(calc_value.val_num(calc_soft87.excel_pow(1.0 + nom / nf, nf, env.mode) - 1.0))
+        }
+        "NOMINAL" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let eff = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let npery = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if eff <= 0.0 || npery < 1i64 { return .Some(.Error { e: .Num }) }
+            let nf = npery.to_f64()
+            .Some(calc_value.val_num(nf * (calc_soft87.excel_pow(eff + 1.0, 1.0 / nf, env.mode) - 1.0)))
+        }
+        _ => .None
+    }
+}

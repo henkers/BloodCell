@@ -1,0 +1,131 @@
+namespace calc_soft87
+
+// 15-significant-digit quotient rounding for CEILING/FLOOR family and Excel text-to-number scaling
+// (`dc-htmie`, `dc-f58jt`): applies 10^j one hex digit at a time in 80-bit extended registers.
+
+fn up_table(row: u64, d: u64) -> Ext80 {
+    if row == 0u64 {
+        match d {
+            1u64 => ext_const(0x4002u16, 0xA000_0000_0000_0000u64)
+            2u64 => ext_const(0x4005u16, 0xC800_0000_0000_0000u64)
+            3u64 => ext_const(0x4008u16, 0xFA00_0000_0000_0000u64)
+            4u64 => ext_const(0x400Cu16, 0x9C40_0000_0000_0000u64)
+            5u64 => ext_const(0x400Fu16, 0xC350_0000_0000_0000u64)
+            6u64 => ext_const(0x4012u16, 0xF424_0000_0000_0000u64)
+            7u64 => ext_const(0x4016u16, 0x9896_8000_0000_0000u64)
+            8u64 => ext_const(0x4019u16, 0xBEBC_2000_0000_0000u64)
+            9u64 => ext_const(0x401Cu16, 0xEE6B_2800_0000_0000u64)
+            10u64 => ext_const(0x4020u16, 0x9502_F900_0000_0000u64)
+            11u64 => ext_const(0x4023u16, 0xBA43_B740_0000_0000u64)
+            12u64 => ext_const(0x4026u16, 0xE8D4_A510_0000_0000u64)
+            13u64 => ext_const(0x402Au16, 0x9184_E72A_0000_0000u64)
+            14u64 => ext_const(0x402Du16, 0xB5E6_20F4_8000_0000u64)
+            _ => ext_const(0x4030u16, 0xE35F_A931_A000_0000u64)
+        }
+    } else {
+        match d {
+            1u64 => ext_const(0x4034u16, 0x8E1B_C9BF_0400_0000u64)
+            2u64 => ext_const(0x4069u16, 0x9DC5_ADA8_2B70_B59Eu64)
+            3u64 => ext_const(0x409Eu16, 0xAF29_8D05_0E43_95D7u64)
+            4u64 => ext_const(0x40D3u16, 0xC278_1F49_FFCF_A6D5u64)
+            5u64 => ext_const(0x4108u16, 0xD7E7_7A8F_87DA_F7FCu64)
+            6u64 => ext_const(0x413Du16, 0xEFB3_AB16_C59B_14A3u64)
+            7u64 => ext_const(0x4173u16, 0x850F_ADC0_9923_329Eu64)
+            8u64 => ext_const(0x41A8u16, 0x93BA_47C9_80E9_8CE0u64)
+            9u64 => ext_const(0x41DDu16, 0xA402_B9C5_A8D3_A6E7u64)
+            10u64 => ext_const(0x4212u16, 0xB616_A12B_7FE6_17AAu64)
+            11u64 => ext_const(0x4247u16, 0xCA28_A291_859B_BF93u64)
+            12u64 => ext_const(0x427Cu16, 0xE070_F78D_3927_556Bu64)
+            13u64 => ext_const(0x42B1u16, 0xF92E_0C35_3782_6146u64)
+            14u64 => ext_const(0x42E7u16, 0x8A52_96FF_E33C_C930u64)
+            _ => ext_const(0x431Cu16, 0x9991_A6F3_D6BF_1766u64)
+        }
+    }
+}
+
+fn down_table(row: u64, d: u64) -> Ext80 {
+    if row == 0u64 {
+        match d {
+            1u64 => ext_const(0x3FFBu16, 0xCCCC_CCCC_CCCC_CCCDu64)
+            2u64 => ext_const(0x3FF8u16, 0xA3D7_0A3D_70A3_D70Au64)
+            3u64 => ext_const(0x3FF5u16, 0x8312_6E97_8D4F_DF3Bu64)
+            4u64 => ext_const(0x3FF1u16, 0xD1B7_1758_E219_652Cu64)
+            5u64 => ext_const(0x3FEEu16, 0xA7C5_AC47_1B47_8423u64)
+            6u64 => ext_const(0x3FEBu16, 0x8637_BD05_AF6C_69B6u64)
+            7u64 => ext_const(0x3FE7u16, 0xD6BF_94D5_E57A_42BCu64)
+            8u64 => ext_const(0x3FE4u16, 0xABCC_7711_8461_CEFDu64)
+            9u64 => ext_const(0x3FE1u16, 0x8970_5F41_36B4_A597u64)
+            10u64 => ext_const(0x3FDDu16, 0xDBE6_FECE_BDED_D5BFu64)
+            11u64 => ext_const(0x3FDAu16, 0xAFEB_FF0B_CB24_AAFFu64)
+            12u64 => ext_const(0x3FD7u16, 0x8CBC_CC09_6F50_88CCu64)
+            13u64 => ext_const(0x3FD3u16, 0xE12E_1342_4BB4_0E13u64)
+            14u64 => ext_const(0x3FD0u16, 0xB424_DC35_095C_D80Fu64)
+            _ => ext_const(0x3FCDu16, 0x901D_7CF7_3AB0_ACD9u64)
+        }
+    } else {
+        match d {
+            1u64 => ext_const(0x3FC9u16, 0xE695_94BE_C44D_E15Bu64)
+            2u64 => ext_const(0x3F94u16, 0xCFB1_1EAD_4539_94BAu64)
+            3u64 => ext_const(0x3F5Fu16, 0xBB12_7C53_B17E_C159u64)
+            4u64 => ext_const(0x3F2Au16, 0xA87F_EA27_A539_E9A5u64)
+            5u64 => ext_const(0x3EF5u16, 0x97C5_60BA_6B09_19A6u64)
+            6u64 => ext_const(0x3EC0u16, 0x88B4_02F7_FD75_539Bu64)
+            7u64 => ext_const(0x3E8Au16, 0xF643_35BC_F065_D37Du64)
+            8u64 => ext_const(0x3E55u16, 0xDDD0_467C_64BC_E4A1u64)
+            9u64 => ext_const(0x3E20u16, 0xC7CA_BA6E_7C53_82C9u64)
+            10u64 => ext_const(0x3DEBu16, 0xB3F4_E093_DB73_A093u64)
+            11u64 => ext_const(0x3DB6u16, 0xA217_27DB_38CB_0030u64)
+            12u64 => ext_const(0x3D81u16, 0x91FF_8377_5423_CC06u64)
+            13u64 => ext_const(0x3D4Cu16, 0x8380_DEA9_3DA4_BC60u64)
+            14u64 => ext_const(0x3D16u16, 0xECE5_3CEC_4A31_4EBEu64)
+            _ => ext_const(0x3CE1u16, 0xD560_5FCD_CF32_E1D7u64)
+        }
+    }
+}
+
+fn scale_pow10(v_in: Ext80, j: i32) -> Ext80 {
+    let up = j > 0i32
+    let rest: u64 = if j < 0i32 { (-j).to_u64() } else { j.to_u64() }
+    let v = v_in
+    let d0 = rest & 15u64
+    if d0 != 0u64 {
+        let f = if up { up_table(0u64, d0) } else { down_table(0u64, d0) }
+        v = ext_mul(v, f, CW_PC64_RN)
+    }
+    rest = rest >> 4u64
+    let d1 = rest & 15u64
+    if d1 != 0u64 {
+        let f = if up { up_table(1u64, d1) } else { down_table(1u64, d1) }
+        v = ext_mul(v, f, CW_PC64_RN)
+    }
+    rest = rest >> 4u64
+    let top = if up { ext_const(0x4351u16, 0xAA7E_EBFB_9DF9_DE8Eu64) }
+              else { ext_const(0x3CACu16, 0xC031_4325_637A_193Au64) }
+    for _ in 0u64..rest {
+        v = ext_mul(v, top, CW_PC64_RN)
+    }
+    v
+}
+
+/// `x` rounded to 15 significant digits in x87 extended registers (CEILING/FLOOR family).
+pub fn excel_x87_round_15(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() { return x }
+    let ax = x.abs()
+    let u = ext_unpack(ext_from_f64(ax))
+    // frexp exponent b where 2^(b-1) <= |x| < 2^b is u.exp + 1
+    let b = (u.exp + 1i32).to_i64()
+    let k = (calc_value.div_euclid_i64(b * 10_000i64, 33_219i64) - 14i64).to_i32()
+    let scaled = scale_pow10(ext_from_f64(ax), -k)
+    if ext_to_f64(scaled, CW_PC64_RZ) < 1.0e14 {
+        scaled = ext_mul(scaled, ext_from_f64(10.0), CW_PC64_RN)
+        k -= 1i32
+    }
+    let whole = ext_rndint(ext_add(scaled, ext_from_f64(0.5), CW_PC64_RN), CW_PC64_RZ)
+    let rounded = ext_to_f64(scale_pow10(whole, k), CW_PC64_RN)
+    if x < 0.0 { -rounded } else { rounded }
+}
+
+/// Decimal coefficient times 10^j as Excel's number-text reader forms it (`dc-f58jt`).
+pub fn excel_x87_decimal_scale(coeff: f64, j: i32) -> f64 {
+    ext_to_f64(scale_pow10(ext_from_f64(coeff), j), CW_PC64_RN)
+}

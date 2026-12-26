@@ -1,0 +1,21 @@
+/// `calc_x87_hw`: Optional x86/x86-64 hardware x87 shim (audited C source with
+/// 2026-12-25 Review PR-4A `fnclex` before `fldcw` and `fptan` C2=1 fixes).
+/// Kept isolated from the portable core so `calc_soft87`..`calc_engine` stay `caps: []`.
+Package {
+    name: "calc_x87_hw"
+    src: "."
+    deps: [Dep { name: "calc_soft87" }]
+    ffi: Ffi {
+        symbols: [
+            "bc_x87_supported",
+            "bc_x87_add_f64", "bc_x87_sub_f64", "bc_x87_mul_f64", "bc_x87_div_f64", "bc_x87_sqrt_f64",
+            "bc_x87_ext_add", "bc_x87_ext_sub", "bc_x87_ext_mul", "bc_x87_ext_div",
+            "bc_x87_ext_sqrt", "bc_x87_ext_rndint", "bc_x87_ext_scale",
+            "bc_x87_ext_f2xm1", "bc_x87_ext_fyl2x", "bc_x87_ext_fpatan", "bc_x87_ext_tan",
+            "bc_x87_ext_to_f64",
+        ]
+        common: Link {
+            c_sources: ["c/x87_hw.c"]
+        }
+    }
+}

@@ -1,0 +1,11 @@
+/// `calc_security`: Uniform macro policy across `.xlsm`/`.xlsb`/`.xltm`/`.xlam` (Review C-01),
+/// Windows Zone.Identifier + macOS `com.apple.quarantine` MOTW, URL scheme allowlist (C-07/C-12),
+/// bounded archive/encryption/drawing budgets (C-15/C-16), and symlink/traversal-safe path helpers
+/// (including macOS `/tmp` -> `/private/tmp` and `/var` -> `/private/var` canonical equality).
+/// Pure Blood (`caps: []`, zero unsafe, WASM32-clean).
+Package {
+    name: "calc_security"
+    src: "."
+    caps: []
+    deps: []
+}

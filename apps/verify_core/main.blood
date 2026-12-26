@@ -1,0 +1,195 @@
+namespace verify_core
+
+fn parse_hex_f64(s: str) -> Option<f64> {
+    let t = s.trim()
+    let hex = if t.starts_with("0x") || t.starts_with("0X") { slice_s(t, 2u64, t.len()) } else { t.clone() }
+    let bits = std.num.parse_u64_radix(hex, 16u8) catch { _ => return .None }
+    .Some(std.f64.from_bits(bits))
+}
+
+fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let db: [u8] = digits
+    let out = std.bytes.Bytes.with_capacity(18u64)
+    out.push_bytes("0x")
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        let nib = (v >> (i * 4u64)) & 0xFu64
+        out.push_byte(db[nib])
+    }
+    (try out.to_str()).ok() ?? "0x0"
+}
+
+fn slice_s(s: str, lo: u64, hi: u64) -> str {
+    let b: [u8] = s
+    if lo >= hi || lo >= b.len { return "" }
+    let e = if hi < b.len { hi } else { b.len }
+    let out = std.bytes.Bytes.with_capacity(e - lo)
+    out.push_bytes(b[lo..e])
+    (try out.to_str()).ok() ?? ""
+}
+
+fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let st: u64 = 0u64
+    for i in 0u64..b.len {
+        if b[i] == sep {
+            out.push(slice_s(s, st, i))
+            st = i + 1u64
+        }
+    }
+    out.push(slice_s(s, st, b.len))
+    out
+}
+
+fn ulp_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+fn load_cells(mut h: calc_fml.EvalHost, spec: str) {
+    let parts = split_byte(spec, 32u8)
+    for part in parts {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let kv = split_byte(p, 61u8) // '='
+        if kv.len() != 2u64 { continue }
+        if calc_value.parse_a1(kv[0u64]) is .Some((r, c, _, _)) {
+            if parse_hex_f64(kv[1u64]) is .Some(val) {
+                h.set_cell(0u32, r, c, calc_value.val_num(val))
+            }
+        }
+    }
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = std.sys.Fs.read_regular_bounded(path, 8_388_608u64)?
+    b.to_str()?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base = "/home/antigravity/DnaCalc/DnaCalc"
+    // 1. x87_excel_ground_truth.tsv (252 rows: OP \t IN_HEX \t OUT_HEX)
+    let gt_text = read_text("${base}/crates/calc-func/src/ported/excel_numeric/x87_excel_ground_truth.tsv") catch {
+        _ => { let _ = try std.sys.Stdio.write_out("error: cannot read x87_excel_ground_truth.tsv\n"); return 1u8 }
+    }
+    let gt_exact: u64 = 0u64
+    let gt_1ulp: u64 = 0u64
+    let gt_miss: u64 = 0u64
+    let gt_first_miss = ""
+    for line in split_byte(gt_text, 10u8) {
+        let cols = split_byte(line.trim(), 9u8)
+        if cols.len() < 3u64 { continue }
+        let op = cols[0u64]
+        let .Some(xin) = parse_hex_f64(cols[1u64]) else { continue }
+        let .Some(exp) = parse_hex_f64(cols[2u64]) else { continue }
+        let got = if op == "EXP" { calc_soft87.excel_exp(xin, .Amd) }
+            else if op == "LN" { calc_soft87.excel_log(xin, .Amd) }
+            else { continue }
+        let gb = got.to_bits()
+        let eb = exp.to_bits()
+        let d = ulp_diff(gb, eb)
+        if d == 0u64 { gt_exact += 1u64 }
+        else if d == 1u64 {
+            gt_1ulp += 1u64
+            if gt_first_miss.is_empty() { gt_first_miss = "${op}(${cols[1u64]}) got=${hex_u64(gb)} exp=${hex_u64(eb)}" }
+        } else {
+            gt_miss += 1u64
+            if gt_first_miss.is_empty() { gt_first_miss = "${op}(${cols[1u64]}) got=${hex_u64(gb)} exp=${hex_u64(eb)} ulp=${d}" }
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("GROUND_TRUTH(AMD): exact=${gt_exact} 1ulp=${gt_1ulp} >1ulp=${gt_miss}\n")
+    if !gt_first_miss.is_empty() {
+        let _ = try std.sys.Stdio.write_out("  first_diff: ${gt_first_miss}\n")
+    }
+
+    // 2. arm-batch/questions.tsv (224 rows)
+    let arm_text = read_text("${base}/tools/arm-batch/questions.tsv") catch {
+        _ => { let _ = try std.sys.Stdio.write_out("error: cannot read arm-batch\n"); return 1u8 }
+    }
+    let arm_exact: u64 = 0u64; let arm_1ulp: u64 = 0u64; let arm_miss: u64 = 0u64; let arm_err: u64 = 0u64
+    let arm_first = ""
+    let arm_hdr = true
+    for line in split_byte(arm_text, 10u8) {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        if arm_hdr { arm_hdr = false; continue }
+        let cols = split_byte(l, 9u8)
+        if cols.len() < 6u64 { continue }
+        let .Some(exp) = parse_hex_f64(cols[5u64]) else { continue }
+        let h = calc_fml.EvalHost.new()
+        h.env.mode = .Amd
+        load_cells(mut h, cols[4u64])
+        let res = calc_fml.eval_formula(mut h, cols[3u64])
+        if res is .Number { v } {
+            let d = ulp_diff(v.to_bits(), exp.to_bits())
+            if d == 0u64 { arm_exact += 1u64 }
+            else if d == 1u64 {
+                arm_1ulp += 1u64
+                if arm_first.is_empty() { arm_first = "id=${cols[0u64]} ${cols[3u64]} got=${hex_u64(v.to_bits())} exp=${hex_u64(exp.to_bits())}" }
+            } else {
+                arm_miss += 1u64
+                if arm_first.is_empty() { arm_first = "id=${cols[0u64]} ${cols[3u64]} got=${hex_u64(v.to_bits())} exp=${hex_u64(exp.to_bits())} ulp=${d}" }
+            }
+        } else {
+            arm_err += 1u64
+            if arm_first.is_empty() { arm_first = "id=${cols[0u64]} ${cols[3u64]} non-number" }
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("ARM_BATCH(ext80): exact=${arm_exact} 1ulp=${arm_1ulp} >1ulp=${arm_miss} err=${arm_err}\n")
+    if !arm_first.is_empty() {
+        let _ = try std.sys.Stdio.write_out("  first_diff: ${arm_first}\n")
+    }
+
+    // 3. intel-batch/questions.tsv (558 rows: check AMD mode vs excel_on_amd AND Intel mode vs dna_calc_on_intel)
+    let int_text = read_text("${base}/tools/intel-batch/questions.tsv") catch {
+        _ => { let _ = try std.sys.Stdio.write_out("error: cannot read intel-batch\n"); return 1u8 }
+    }
+    let ia_exact: u64 = 0u64; let ia_1ulp: u64 = 0u64; let ia_miss: u64 = 0u64; let ia_nm: u64 = 0u64; let ia_err: u64 = 0u64
+    let ii_exact: u64 = 0u64; let ii_1ulp: u64 = 0u64; let ii_miss: u64 = 0u64
+    let int_hdr = true
+    let ia_samples: u64 = 0u64
+    for line in split_byte(int_text, 10u8) {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        if int_hdr { int_hdr = false; continue }
+        let cols = split_byte(l, 9u8)
+        if cols.len() < 7u64 { continue }
+        let .Some(exp_amd) = parse_hex_f64(cols[5u64]) else { continue }
+        let .Some(exp_int) = parse_hex_f64(cols[6u64]) else { continue }
+        let ha = calc_fml.EvalHost.new()
+        ha.env.mode = .Amd
+        load_cells(mut ha, cols[4u64])
+        let ra = calc_fml.eval_formula(mut ha, cols[3u64])
+        match ra {
+            .NotModeled { .. } => { ia_nm += 1u64 }
+            .Number { v } => {
+                let d = ulp_diff(v.to_bits(), exp_amd.to_bits())
+                if d == 0u64 { ia_exact += 1u64 }
+                else if d == 1u64 { ia_1ulp += 1u64 }
+                else {
+                    ia_miss += 1u64
+                    if ia_samples < 6u64 {
+                        ia_samples += 1u64
+                        let _ = try std.sys.Stdio.write_out("  intel_amd_miss id=${cols[0u64]} fn=${cols[2u64]} got=${hex_u64(v.to_bits())} exp=${hex_u64(exp_amd.to_bits())} ulp=${d}\n")
+                    }
+                }
+            }
+            _ => { ia_err += 1u64 }
+        }
+        let hi = calc_fml.EvalHost.new()
+        hi.env.mode = .Intel
+        load_cells(mut hi, cols[4u64])
+        let ri = calc_fml.eval_formula(mut hi, cols[3u64])
+        if ri is .Number { v } {
+            let d = ulp_diff(v.to_bits(), exp_int.to_bits())
+            if d == 0u64 { ii_exact += 1u64 }
+            else if d == 1u64 { ii_1ulp += 1u64 }
+            else { ii_miss += 1u64 }
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("INTEL_BATCH(AMD): exact=${ia_exact} 1ulp=${ia_1ulp} >1ulp=${ia_miss} nm=${ia_nm} err=${ia_err}\n")
+    let _ = try std.sys.Stdio.write_out("INTEL_BATCH(Intel): exact=${ii_exact} 1ulp=${ii_1ulp} >1ulp=${ii_miss}\n")
+    0u8
+}

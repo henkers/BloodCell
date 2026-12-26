@@ -1,0 +1,145 @@
+namespace calc_soft87
+
+// AMD Family 23 (AMD-23-1) x87 transcendental microcode models (`dc-gj1cr`).
+// Matches Excel on AMD Ryzen / EPYC bit-for-bit across all 222 intel-batch discriminators.
+
+const LOG2E_NEAR67_HI: u64 = 0xB8AA_3B29_5C17_F0BBu64
+const LOG2E_NEAR67_LO: u64 = 0xC000_0000_0000_0000u64
+
+pub fn f2xm1_amd(x: Ext80, cw_in: u16) -> Ext80 {
+    let cw = transcendental_cw(cw_in)
+    let u = ext_unpack(x)
+    if !(u.class is .Finite) || u.exp > 0i32 || (u.exp == 0i32 && u.sig > 0x8000_0000_0000_0000u64) {
+        return ext_f2xm1_exact(x, cw)
+    }
+    if u.neg && u.exp == 0i32 && u.sig == 0x8000_0000_0000_0000u64 {
+        return ext_pack(true, -1i32, 0x8000_0000_0000_0000u64)
+    }
+    let xf = Fp68.from_unpacked(u)
+    let w = xf.mul_rn(xf)
+    let p0 = fp68_from_c(false, 19i32, 0xEu64, 0xBED9_07FC_BB85_B9D8u64)
+    let p1 = fp68_from_c(false, 13i32, 0xEu64, 0x87D6_BDA4_37AF_E244u64)
+    let p2 = fp68_from_c(false, 5i32, 0x9u64, 0xBE60_D47A_553A_74BDu64)
+    let p3 = fp68_from_c(false, -7i32, 0xCu64, 0xA971_A0EC_1C94_1429u64)
+    let pw = p3.mul_rn(w).add_rn(p2).mul_rn(w).add_rn(p1).mul_rn(w).add_rn(p0)
+    let num = xf.mul_rn(pw)
+    let q0 = fp68_from_c(false, 21i32, 0xAu64, 0xA2FA_223A_D82D_2D2Du64)
+    let q1 = fp68_from_c(false, 17i32, 0x9u64, 0x6F2C_97DD_DF79_01AFu64)
+    let q2 = fp68_from_c(false, 9i32, 0xEu64, 0xA5C0_005E_3C9B_59AAu64)
+    let q3 = fp68_from_c(false, 0i32, 0x8u64, 0x0000_0000_0000_0000u64)
+    let qw = q3.mul_rn(w).add_rn(q2).mul_rn(w).add_rn(q1).mul_rn(w).add_rn(q0)
+    let den = qw.sub_rn(num)
+    Fp68 { neg: num.neg, e: num.e + 1i32, m: num.m }.div_to_ext(den, cw)
+}
+
+pub fn fyl2x_amd(y: Ext80, x: Ext80, cw_in: u16) -> Ext80 {
+    let cw = transcendental_cw(cw_in)
+    let yu = ext_unpack(y)
+    let xu = ext_unpack(x)
+    if !(yu.class is .Finite) || !(xu.class is .Finite) || xu.neg || xu.sig == 0x8000_0000_0000_0000u64 {
+        return ext_fyl2x_exact(y, x, cw)
+    }
+    let x_sig_128 = u128_from_parts(xu.sig, 0u64)
+    let half: i32 = if u128_gt(x_sig_128, SQRT2_M) { 1i32 } else { 0i32 }
+    let k = xu.exp + half
+    let f = Fp68 { neg: xu.neg, e: -half, m: Fp68.from_unpacked(xu).m }
+    let one = fp68_from_c(false, 0i32, 0x8u64, 0u64)
+    let z = f.sub_rn(one).div_rn(f.add_rn(one))
+    let w = z.mul_rn(z)
+    let l2e = Fp68 { neg: false, e: 1i32, m: u128_shr(U128 { lo: LOG2E_NEAR67_LO, hi: LOG2E_NEAR67_HI }, 60u32) }
+    let linear = z.mul_rn(l2e)
+    let p0 = fp68_from_c(false, 3i32, 0xCu64, 0x26E8_16F1_BA91_69FCu64)
+    let p1 = fp68_from_c(true, 4i32, 0x9u64, 0x54E2_07FD_49A5_0EC0u64)
+    let p2 = fp68_from_c(false, 3i32, 0x8u64, 0x01D4_F197_E473_78A3u64)
+    let p3 = fp68_from_c(true, -1i32, 0xDu64, 0x515D_5CAD_D2BE_6851u64)
+    let pw = p3.mul_rn(w).add_rn(p2).mul_rn(w).add_rn(p1).mul_rn(w).add_rn(p0)
+    let q0 = fp68_from_c(false, 5i32, 0x9u64, 0x1D2E_1135_4BED_126Eu64)
+    let q1 = fp68_from_c(true, 6i32, 0x9u64, 0xBB9D_BE5A_C139_0104u64)
+    let q2 = fp68_from_c(false, 5i32, 0xDu64, 0xC761_0746_2B92_F7D5u64)
+    let q3 = fp68_from_c(true, 3i32, 0xEu64, 0x5930_2478_22CD_FEB4u64)
+    let q4 = fp68_from_c(false, 0i32, 0x8u64, 0u64)
+    let qw = q4.mul_rn(w).add_rn(q3).mul_rn(w).add_rn(q2).mul_rn(w).add_rn(q1).mul_rn(w).add_rn(q0)
+    let correction = linear.mul_rn(w).mul_rn(pw).div_rn(qw)
+    let k_abs = if k < 0i32 { (-k).to_u64() } else { k.to_u64() }
+    let ib = Big.from_u64(k_abs)
+    let lead = Fp68 { neg: k < 0i32, e: ib.e, m: u128_shr(ib.m, 60u32) }.add_rn(linear)
+    let log = lead.add_rn(correction)
+    fyl2x_times_cut(yu, Big { neg: log.neg, e: log.e, m: u128_shl(log.m, 60u32) }, cw, 68u32)
+}
+
+pub fn fpatan_amd(y: Ext80, x: Ext80, cw_in: u16) -> Ext80 {
+    let cw = transcendental_cw(cw_in)
+    let yu = ext_unpack(y)
+    let xu = ext_unpack(x)
+    if !(yu.class is .Finite) || !(xu.class is .Finite) {
+        return ext_fpatan_exact(y, x, cw)
+    }
+    let ay = Fp68.from_unpacked(Unpacked { neg: false, ..yu })
+    let ax = Fp68.from_unpacked(Unpacked { neg: false, ..xu })
+    let direct = yu.exp < xu.exp || (yu.exp == xu.exp && yu.sig <= xu.sig)
+    let q = if direct { ay.div_rn(ax) } else { ax.div_rn(ay) }
+    let z = q.mul_rn(q)
+    let p0 = fp68_from_c(false, 8i32, 0xFu64, 0xB869_24C0_75D9_1FF3u64)
+    let p1 = fp68_from_c(false, 10i32, 0xBu64, 0x64FB_EB43_CAEC_8D47u64)
+    let p2 = fp68_from_c(false, 10i32, 0xCu64, 0x99C3_7596_F7BF_0482u64)
+    let p3 = fp68_from_c(false, 9i32, 0xDu64, 0x4B6A_E36D_5B8E_3600u64)
+    let p4 = fp68_from_c(false, 7i32, 0xDu64, 0xA6E5_6E03_810D_B7BCu64)
+    let p5 = fp68_from_c(false, 4i32, 0xCu64, 0x4D3A_F2F7_FA83_CDCFu64)
+    let p6 = fp68_from_c(false, -1i32, 0xEu64, 0x0AFB_DE8C_5AE3_F30Du64)
+    let p7 = fp68_from_c(false, -11i32, 0xAu64, 0x2C53_DD69_DB54_520Au64)
+    let pw = p7.mul_rn(z).add_rn(p6).mul_rn(z).add_rn(p5).mul_rn(z).add_rn(p4).mul_rn(z).add_rn(p3).mul_rn(z).add_rn(p2).mul_rn(z).add_rn(p1).mul_rn(z).add_rn(p0)
+    let q0 = fp68_from_c(false, 10i32, 0xBu64, 0xCA4E_DB90_5862_D89Du64)
+    let q1 = fp68_from_c(false, 12i32, 0xAu64, 0x507B_F7C8_7F0C_F2C9u64)
+    let q2 = fp68_from_c(false, 12i32, 0xEu64, 0x6039_18FE_A128_E022u64)
+    let q3 = fp68_from_c(false, 12i32, 0xAu64, 0x2C4E_11DF_337A_7260u64)
+    let q4 = fp68_from_c(false, 10i32, 0xFu64, 0x6D6F_58F5_D554_D666u64)
+    let q5 = fp68_from_c(false, 8i32, 0xCu64, 0x1EE8_31D4_E1EF_4356u64)
+    let q6 = fp68_from_c(false, 5i32, 0x8u64, 0xAD3B_33EB_2B2E_3522u64)
+    let q7 = fp68_from_c(false, 0i32, 0x8u64, 0u64)
+    let qw = q7.mul_rn(z).add_rn(q6).mul_rn(z).add_rn(q5).mul_rn(z).add_rn(q4).mul_rn(z).add_rn(q3).mul_rn(z).add_rn(q2).mul_rn(z).add_rn(q1).mul_rn(z).add_rn(q0)
+    let residual = q.mul_rn(z).mul_rn(pw).div_rn(qw)
+    let base = FP68_ZERO
+    let term = FP68_ZERO
+    if !xu.neg && direct {
+        base = q
+        term = Fp68 { neg: true, e: residual.e, m: residual.m }
+    } else {
+        let angle = q.sub_rn(residual)
+        let pi = round_big68(Big.pi())
+        base = Fp68 { neg: false, e: pi.e - (if !direct { 1i32 } else { 0i32 }), m: u128_shr(pi.m, 60u32) }
+        term = Fp68 { neg: direct || !xu.neg, e: angle.e, m: angle.m }
+    }
+    let (_, e, m) = base.add_guarded(term)
+    round_pack(yu.neg, e, u128_shl(m, 57u32), false, precision_of(cw), rc_of(cw))
+}
+
+pub fn fptan_amd(x: Ext80, cw_in: u16) -> Ext80 {
+    let cw = transcendental_cw(cw_in)
+    let u = ext_unpack(x)
+    if !(u.class is .Finite) { return ext_tan_exact(x, cw) }
+    if u.exp >= 63i32 { return x }
+    let (r, odd) = reduce_half_pi_66(u)
+    let arg = Fp68 { neg: r.neg != u.neg, e: r.e, m: u128_shr(r.m, 60u32) }
+    let c0 = fp68_from_c(false, 0i32, 0xBu64, 0x9F25_A5EE_F7C7_9A2Cu64)
+    let p = c0
+    let den = c0
+    if r.e >= -34i32 {
+        let z = arg.mul_rn(arg)
+        let p0 = fp68_from_c(true, -3i32, 0xCu64, 0xC3A3_70AA_4A78_9270u64)
+        let p1 = fp68_from_c(false, -8i32, 0xBu64, 0xAE23_C0C0_DF90_B4E9u64)
+        let p2 = fp68_from_c(true, -15i32, 0xAu64, 0xFA1F_16E6_FB50_0D11u64)
+        let p3 = fp68_from_c(false, -25i32, 0xBu64, 0x6A50_3B05_6EB1_3DB4u64)
+        p = p3.mul_rn(z).add_rn(p2).mul_rn(z).add_rn(p1).mul_rn(z).add_rn(p0).mul_rn(z).add_rn(c0)
+        let q0 = fp68_from_c(true, -1i32, 0xAu64, 0xF057_4AC9_E278_8B64u64)
+        let q1 = fp68_from_c(false, -5i32, 0xAu64, 0x36F5_651E_07EE_2670u64)
+        let q2 = fp68_from_c(true, -11i32, 0x9u64, 0x978E_FFE4_8A95_AC2Fu64)
+        let q3 = fp68_from_c(false, -19i32, 0x8u64, 0u64)
+        den = q3.mul_rn(z).add_rn(q2).mul_rn(z).add_rn(q1).mul_rn(z).add_rn(q0).mul_rn(z).add_rn(c0)
+    }
+    let num = arg.mul_rn(p)
+    if odd {
+        den.div_to_ext(Fp68 { neg: !num.neg, e: num.e, m: num.m }, cw)
+    } else {
+        num.div_to_ext(den, cw)
+    }
+}

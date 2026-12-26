@@ -1,0 +1,8 @@
+/// `calc_value`: Core Excel worksheet value model, error codes, checked 64-bit grid
+/// coordinates, UTF-16 length limits, date serials (1900 Lotus leap bug & 1904),
+/// and numeric processor policy. Pure Blood (`caps: []`, zero unsafe, zero FFI).
+Package {
+    name: "calc_value"
+    src: "."
+    caps: []
+}

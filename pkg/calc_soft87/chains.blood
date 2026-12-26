@@ -1,0 +1,255 @@
+namespace calc_soft87
+
+// Explicit NumericMode dispatch for the four open x87 transcendentals and exact 80-bit chains.
+// Default (`Fast`) and `Amd` use `f*_amd` for 100% reproducible cross-platform bits matching
+// Excel on AMD (Excel's reference PC); `Intel` uses `f*_intel`; `Hardware` uses the audited C shim.
+
+pub fn op_f2xm1(x: Ext80, cw: u16, mode: calc_value.NumericMode) -> Ext80 {
+    match mode {
+        .Fast | .Amd | .Hardware => f2xm1_amd(x, cw)
+        .Intel => f2xm1_intel(x, cw)
+        .ExactRef => ext_f2xm1_exact(x, cw)
+    }
+}
+
+pub fn op_fyl2x(y: Ext80, x: Ext80, cw: u16, mode: calc_value.NumericMode) -> Ext80 {
+    match mode {
+        .Fast | .Amd | .Hardware => fyl2x_amd(y, x, cw)
+        .Intel => fyl2x_intel(y, x, cw)
+        .ExactRef => ext_fyl2x_exact(y, x, cw)
+    }
+}
+
+pub fn op_fpatan(y: Ext80, x: Ext80, cw: u16, mode: calc_value.NumericMode) -> Ext80 {
+    match mode {
+        .Fast | .Amd | .Hardware => fpatan_amd(y, x, cw)
+        .Intel => fpatan_intel(y, x, cw)
+        .ExactRef => ext_fpatan_exact(y, x, cw)
+    }
+}
+
+pub fn op_tan(x: Ext80, cw: u16, mode: calc_value.NumericMode) -> Ext80 {
+    match mode {
+        .Fast | .Amd | .Hardware => fptan_amd(x, cw)
+        .Intel => fptan_intel(x, cw)
+        .ExactRef => ext_tan_exact(x, cw)
+    }
+}
+
+/// Double-rounded binary64 arithmetic (`RN53(RN64(a op b))`) matching Excel x87 spilled ops.
+pub fn x87_add(a: f64, b: f64) -> f64 {
+    ext_to_f64(ext_add(ext_from_f64(a), ext_from_f64(b), CW_PC64_RN), CW_PC64_RN)
+}
+
+pub fn x87_sub(a: f64, b: f64) -> f64 {
+    ext_to_f64(ext_sub(ext_from_f64(a), ext_from_f64(b), CW_PC64_RN), CW_PC64_RN)
+}
+
+pub fn x87_mul(a: f64, b: f64) -> f64 {
+    ext_to_f64(ext_mul(ext_from_f64(a), ext_from_f64(b), CW_PC64_RN), CW_PC64_RN)
+}
+
+pub fn x87_div(a: f64, b: f64) -> f64 {
+    ext_to_f64(ext_div(ext_from_f64(a), ext_from_f64(b), CW_PC64_RN), CW_PC64_RN)
+}
+
+pub fn x87_sqrt(x: f64) -> f64 {
+    ext_to_f64(ext_sqrt(ext_from_f64(x), CW_PC64_RN), CW_PC64_RN)
+}
+
+/// Excel's `EXP(x)` x87 chain (ww34: negative fraction uses extended reciprocal `1 / (1 + F2XM1(-f))`).
+pub fn pow2_excel_exp(t: Ext80, mode: calc_value.NumericMode) -> Ext80 {
+    let whole = ext_rndint(t, CW_PC64_RN)
+    let fraction = ext_sub(t, whole, CW_PC64_RN)
+    let m = if ext_neg(fraction) {
+        ext_div(ext_one(), ext_add(op_f2xm1(ext_chs(fraction, CW_PC64_RN), CW_PC64_RN, mode), ext_one(), CW_PC64_RN), CW_PC64_RN)
+    } else {
+        ext_add(op_f2xm1(fraction, CW_PC64_RN, mode), ext_one(), CW_PC64_RN)
+    }
+    ext_scale(m, whole, CW_PC64_RN)
+}
+
+pub fn excel_exp(x: f64, mode: calc_value.NumericMode) -> f64 {
+    if x.is_nan() || x == std.f64.INFINITY { return x }
+    if x == std.f64.NEG_INFINITY { return 0.0 }
+    ext_to_f64(pow2_excel_exp(ext_mul(ext_from_f64(x), ext_l2e(), CW_PC64_RN), mode), CW_PC64_RN)
+}
+
+/// Excel's `LN(x)` x87 chain (`FLDLN2 * FYL2X(1, x)`).
+pub fn excel_log(x: f64, mode: calc_value.NumericMode) -> f64 {
+    if x.is_nan() { return x }
+    if x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return std.f64.NEG_INFINITY }
+    if x == std.f64.INFINITY { return std.f64.INFINITY }
+    ext_to_f64(op_fyl2x(ext_ln2(), ext_from_f64(x), CW_PC64_RN, mode), CW_PC64_RN)
+}
+
+/// Excel's `LOG10(x)` x87 chain (`FLDLG2 * FYL2X(1, x)`).
+pub fn excel_log10(x: f64, mode: calc_value.NumericMode) -> f64 {
+    if x.is_nan() { return x }
+    if x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return std.f64.NEG_INFINITY }
+    if x == std.f64.INFINITY { return std.f64.INFINITY }
+    ext_to_f64(op_fyl2x(ext_lg2(), ext_from_f64(x), CW_PC64_RN, mode), CW_PC64_RN)
+}
+
+/// Excel's `ATAN(x)` x87 chain (W111 reduction for |x| > 1).
+pub fn excel_atan(x: f64, mode: calc_value.NumericMode) -> f64 {
+    if x.is_nan() { return x }
+    let mag = x.abs()
+    if mag <= 1.0 {
+        return ext_to_f64(op_fpatan(ext_from_f64(x), ext_one(), CW_PC64_RN, mode), CW_PC64_RN)
+    }
+    let a = op_fpatan(ext_one(), ext_from_f64(mag), CW_PC64_RN, mode)
+    let half_pi = ext_div(ext_pi(), ext_from_f64(2.0), CW_PC64_RN)
+    let res = ext_to_f64(ext_sub(half_pi, a, CW_PC64_RN), CW_PC64_RN)
+    res.copysign(x)
+}
+
+/// Excel's `ATAN2(x_num, y_num)` (note: worksheet argument order is (x, y), math is atan(y/x)).
+pub fn excel_atan2(y: f64, x: f64, mode: calc_value.NumericMode) -> f64 {
+    ext_to_f64(op_fpatan(ext_from_f64(y), ext_from_f64(x), CW_PC64_RN, mode), CW_PC64_RN)
+}
+
+/// Shared 8087 `FPTAN` circular chain matching `DnaCalc` `sincos_with` (cb16 / W109).
+fn excel_sincos(x: f64, is_cos: bool, mode: calc_value.NumericMode) -> f64 {
+    if !x.is_finite() { return std.f64.NAN }
+    let minus_one = ext_chs(ext_one(), CW_PC64_RN)
+    let pi_half = ext_scale(ext_pi(), minus_one, CW_PC64_RN)
+    let xa = ext_abs(ext_from_f64(x), CW_PC64_RN)
+    let (r, q) = ext_prem1_quo(xa, pi_half, CW_PC64_RN)
+    let t = op_tan(r, CW_PC64_RN, mode)
+    let sq = ext_mul(t, t, CW_PC64_RN)
+    let den = ext_add(ext_one(), sq, CW_PC64_RN)
+    let k = (q + (if is_cos { 1u8 } else { 0u8 })) & 3u8
+    let v = if (k & 1u8) == 0u8 {
+        let s = ext_sqrt(ext_div(sq, den, CW_PC64_RN), CW_PC64_RN)
+        if ext_neg(t) { ext_chs(s, CW_PC64_RN) } else { s }
+    } else {
+        ext_sqrt(ext_div(ext_one(), den, CW_PC64_RN), CW_PC64_RN)
+    }
+    let flip = ((k & 2u8) != 0u8) != (!is_cos && x.to_bits() >> 63u64 != 0u64)
+    if flip { v = ext_chs(v, CW_PC64_RN) }
+    ext_to_f64(v, CW_PC64_RN)
+}
+
+pub fn excel_sin(x: f64, mode: calc_value.NumericMode) -> f64 {
+    excel_sincos(x, false, mode)
+}
+
+pub fn excel_cos(x: f64, mode: calc_value.NumericMode) -> f64 {
+    if !x.is_finite() { return std.f64.NAN }
+    // |x| < 2^-26 returns 1.0 directly in Excel
+    if x.abs() < std.f64.from_bits(0x3E50000000000000u64) { return 1.0 }
+    excel_sincos(x, true, mode)
+}
+
+/// Excel's `TAN(x)` x87 quadrant chain: `FPREM1(x, FLDPI/2)`, `FPTAN`, `-1/tan(r)` on odd quadrants.
+pub fn excel_tan(x: f64, mode: calc_value.NumericMode) -> f64 {
+    if !x.is_finite() { return std.f64.NAN }
+    let minus_one = ext_chs(ext_one(), CW_PC64_RN)
+    let pi_half = ext_scale(ext_pi(), minus_one, CW_PC64_RN)
+    let (r, q) = ext_prem1_quo(ext_from_f64(x), pi_half, CW_PC64_RN)
+    let t = op_tan(r, CW_PC64_RN, mode)
+    let v = if (q & 1u8) == 0u8 {
+        t
+    } else {
+        ext_chs(ext_div(ext_one(), t, CW_PC64_RN), CW_PC64_RN)
+    }
+    ext_to_f64(v, CW_PC64_RN)
+}
+
+/// Excel's `ACOTH(x)` two-regime W109 chain matching `DnaCalc/crates/calc-func/src/ported/acoth.rs`.
+pub fn excel_acoth(x: f64, mode: calc_value.NumericMode) -> Result<f64, calc_value.ExcelError> {
+    let a = x.abs()
+    if a <= 1.0 || x.is_nan() { return .Err(.Num) }
+    let floor_sw = std.f64.from_bits(0x400d_92b1_4ec2_04f3u64)
+    let mag = if a < floor_sw {
+        let ratio = x87_div(a + 1.0, a - 1.0)
+        0.5 * excel_log(ratio, mode)
+    } else {
+        let reciprocal = x87_div(1.0, a)
+        // Normal check: |x| >= 2^-1022
+        if reciprocal.abs() < std.f64.MIN_POSITIVE {
+            0.0
+        } else {
+            let square = x87_mul(a, a)
+            let power = a
+            let sum = reciprocal
+            for k in 1u32..32u32 {
+                power = x87_mul(power, square)
+                let denom = x87_mul((2u32 * k + 1u32).to_f64(), power)
+                let term = x87_div(1.0, denom)
+                let next = x87_add(sum, term)
+                if next == sum { break }
+                sum = next
+            }
+            sum
+        }
+    }
+    .Ok(if mag == 0.0 { 0.0 } else { mag.copysign(x) })
+}
+
+/// Excel's `ASIN(x)` staged x87 chain matching DnaCalc `asin.rs`:
+/// `t = 1 - n; u = 2 - t; root = sqrt(t * u); atan_reduced(n / root)`.
+pub fn excel_asin(x: f64, mode: calc_value.NumericMode) -> f64 {
+    if x < -1.0 || x > 1.0 || x.is_nan() { return std.f64.NAN }
+    let t = x87_sub(1.0, x)
+    let u = x87_sub(2.0, t)
+    let root = x87_sqrt(x87_mul(t, u))
+    let angle = excel_atan(x87_div(x, root), mode)
+    if angle.abs() < std.f64.MIN_POSITIVE { 0.0 } else { angle }
+}
+
+/// Excel's `ACOS(x)` staged x87 chain matching DnaCalc `acos.rs`: `x87_sub(FRAC_PI_2, asin(x))`.
+pub fn excel_acos(x: f64, mode: calc_value.NumericMode) -> f64 {
+    if x < -1.0 || x > 1.0 || x.is_nan() { return std.f64.NAN }
+    let a = excel_asin(x, mode)
+    x87_sub(std.f64.HALF_PI, a)
+}
+
+/// Excel's `POWER(x, y)` core on x87 (`2^(y * log2(x))` with exact integer/sign handling).
+pub fn excel_pow(x: f64, y: f64, mode: calc_value.NumericMode) -> f64 {
+    if y == 0.0 { return 1.0 }
+    if x.is_nan() || y.is_nan() { return std.f64.NAN }
+    if x == 1.0 { return 1.0 }
+    if x == 0.0 {
+        if y > 0.0 { return 0.0 }
+        return std.f64.INFINITY
+    }
+    if x < 0.0 {
+        if y != y.trunc() { return std.f64.NAN }
+        let mag = excel_pow(-x, y, mode)
+        let odd = (y.abs() % 2.0) == 1.0
+        return if odd { -mag } else { mag }
+    }
+    // Exact integer small powers avoid transcendental rounding when exact
+    if y > 0.0 && y == y.trunc() && y <= 64.0 {
+        let yi = y.to_u64()
+        let acc = ext_one()
+        let base = ext_from_f64(x)
+        let e = yi
+        while e > 0u64 {
+            if (e & 1u64) == 1u64 { acc = ext_mul(acc, base, CW_PC64_RN) }
+            e = e >> 1u64
+            if e > 0u64 { base = ext_mul(base, base, CW_PC64_RN) }
+        }
+        return ext_to_f64(acc, CW_PC64_RN)
+    }
+    let t = op_fyl2x(ext_from_f64(y), ext_from_f64(x), CW_PC64_RN, mode)
+    ext_to_f64(pow2_excel_exp(t, mode), CW_PC64_RN)
+}
+
+/// Excel's `GEOMEAN` with Review PR-4A `+Inf` contract fix: returns `#NUM!` if overflowed.
+pub fn excel_geomean(values: [f64], mode: calc_value.NumericMode) -> Result<f64, calc_value.ExcelError> {
+    if values.len == 0u64 { return .Err(.Num) }
+    let sum_ln = ext_zero(false)
+    for v in values {
+        if v <= 0.0 || !v.is_finite() { return .Err(.Num) }
+        let l = op_fyl2x(ext_ln2(), ext_from_f64(v), CW_PC64_RN, mode)
+        sum_ln = ext_add(sum_ln, l, CW_PC64_RN)
+    }
+    let avg_ln = ext_div(sum_ln, ext_from_f64(values.len.to_f64()), CW_PC64_RN)
+    let res = ext_to_f64(pow2_excel_exp(ext_mul(avg_ln, ext_l2e(), CW_PC64_RN), mode), CW_PC64_RN)
+    if res.is_finite() { .Ok(calc_value.normalize_zero(res)) } else { .Err(.Num) }
+}

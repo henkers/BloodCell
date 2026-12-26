@@ -1,0 +1,649 @@
+namespace calc_doc
+
+// Bounded pure-Blood `.xlsx` / `.xlsm` reader and writer on top of `pkg/zip` and XXE-safe `pkg/xml`.
+// Enforces Review C-01 (uniform VBA detection), C-15 (Agile Encryption spinCount cap),
+// and C-16 (drawing anchor row/col bounds).
+
+fn zip_opts_from(budgets: calc_security.LoadBudgets) -> zip.Options {
+    zip.Options {
+        max_entries: budgets.max_entries,
+        max_archive_bytes: budgets.max_archive_bytes,
+        max_entry_bytes: budgets.max_entry_bytes,
+        max_inflated_bytes: budgets.max_inflated_bytes,
+        max_inflate_bytes: budgets.max_entry_bytes,
+    }
+}
+
+fn opt_bytes(archive: zip.Archive, path: str, opts: zip.Options) -> Option<Vec<u8>> {
+    if archive.find(path) is .None { return .None }
+    (try archive.bytes(path, opts)).ok()
+}
+
+fn attr_str(token: xml.Token, buf: [u8], name: str) -> str {
+    if token.attr(buf, name) is .Some(a) {
+        return xml.decode(a.value(buf))
+    }
+    ""
+}
+
+/// Checks OOXML `EncryptionInfo` XML for `spinCount` exceeding `budgets.max_spin_count` (Review C-15).
+pub fn inspect_encryption_info(data: [u8], budgets: calc_security.LoadBudgets) -> Result<u64, DocError> {
+    if data.len < 8u64 { return .Err(.Malformed) }
+    // Locate `<... spinCount="..." ...>` inside the XML portion starting at byte 8 (or byte 0 for tests).
+    let start: u64 = if data.len > 8u64 && data[0u64] != 60u8 { 8u64 } else { 0u64 }
+    let sc = xml.Scanner.new()
+    sc.push(data[start..data.len])
+    sc.finish()
+    let max_seen: u64 = 0u64
+    loop {
+        let step = (try sc.next()).ok() ?? { return .Err(.XmlFailed) }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                if token.kind is .StartTag | .EmptyTag {
+                    let buf = sc.buffer()
+                    let s = attr_str(token, buf, "spinCount")
+                    if !s.is_empty() {
+                        let spins = std.num.parse_u64(s.trim()) catch { _ => return .Err(.Malformed) }
+                        if calc_security.check_spin_count(spins, budgets) is .Err(_) {
+                            return .Err(.EncryptedTooExpensive)
+                        }
+                        if spins > max_seen { max_seen = spins }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(max_seen)
+}
+
+/// Validates `<xdr:row>` / `<xdr:col>` anchors in drawing XML against `budgets` (Review C-16).
+pub fn parse_drawing_anchors(xml_bytes: [u8], budgets: calc_security.LoadBudgets) -> Result<Vec<DrawingAnchor>, DocError> {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    let anchors: Vec<DrawingAnchor> = []
+    let in_from = false
+    let in_to = false
+    let cur_tag = ""
+    let fr: u64 = 0u64; let fc: u64 = 0u64
+    let tr: u64 = 0u64; let tc: u64 = 0u64
+    let depth: u32 = 0u32
+    loop {
+        let step = (try sc.next()).ok() ?? { return .Err(.XmlFailed) }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        depth += 1u32
+                        if depth > budgets.max_xml_depth { return .Err(.BudgetExceeded) }
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        cur_tag = nm.clone()
+                        if nm == "from" { in_from = true; fr = 0u64; fc = 0u64 }
+                        else if nm == "to" { in_to = true; tr = 0u64; tc = 0u64 }
+                    }
+                    .Text => {
+                        let txt = xml.decode(token.content(buf)).trim()
+                        if !txt.is_empty() && (in_from || in_to) {
+                            if cur_tag == "row" || cur_tag == "col" {
+                                let v = std.num.parse_u64(txt) catch { _ => 0u64 }
+                                if in_from {
+                                    if cur_tag == "row" { fr = v } else { fc = v }
+                                } else {
+                                    if cur_tag == "row" { tr = v } else { tc = v }
+                                }
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "from" {
+                            if calc_security.check_drawing_anchor(fr, fc, budgets) is .Err(_) {
+                                return .Err(.DrawingOutOfBounds)
+                            }
+                            in_from = false
+                        } else if nm == "to" {
+                            if calc_security.check_drawing_anchor(tr, tc, budgets) is .Err(_) {
+                                return .Err(.DrawingOutOfBounds)
+                            }
+                            in_to = false
+                        } else if nm == "twoCellAnchor" || nm == "oneCellAnchor" {
+                            anchors.push(DrawingAnchor {
+                                name: "anchor_${anchors.len() + 1u64}",
+                                from_row: fr.to_u32(),
+                                from_col: fc.to_u32(),
+                                to_row: tr.to_u32(),
+                                to_col: tc.to_u32(),
+                            })
+                        }
+                        cur_tag = ""
+                        if depth > 0u32 { depth -= 1u32 }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    .Ok(anchors)
+}
+
+fn parse_shared_strings(xml_bytes: [u8], budgets: calc_security.LoadBudgets) -> Result<Vec<str>, DocError> {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    let out: Vec<str> = []
+    let in_si = false
+    let in_t = false
+    let cur = ""
+    let depth: u32 = 0u32
+    loop {
+        let step = (try sc.next()).ok() ?? { return .Err(.XmlFailed) }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        depth += 1u32
+                        if depth > budgets.max_xml_depth { return .Err(.BudgetExceeded) }
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "si" { in_si = true; cur = "" }
+                        else if nm == "t" && in_si { in_t = true }
+                    }
+                    .Text => if in_t { cur.push(xml.decode(token.content(buf))) }
+                    .Cdata => if in_t { cur.push(slice_bytes_str(token.content(buf), 0u64, token.content(buf).len)) }
+                    .EndTag => {
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "t" { in_t = false }
+                        else if nm == "si" { out.push(cur); cur = ""; in_si = false }
+                        if depth > 0u32 { depth -= 1u32 }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+fn parse_styles_numfmts(xml_bytes: [u8], budgets: calc_security.LoadBudgets) -> Result<(Map<u32, str>, Vec<u32>), DocError> {
+    let custom = Map.new<u32, str>()
+    let xf_fmt_ids: Vec<u32> = []
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    let in_cell_xfs = false
+    let depth: u32 = 0u32
+    loop {
+        let step = (try sc.next()).ok() ?? { return .Err(.XmlFailed) }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if token.kind is .StartTag {
+                            depth += 1u32
+                            if depth > budgets.max_xml_depth { return .Err(.BudgetExceeded) }
+                        }
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "numFmt" {
+                            let id_s = attr_str(token, buf, "numFmtId")
+                            let code = attr_str(token, buf, "formatCode")
+                            let id = std.num.parse_u32(id_s) catch { _ => 0u32 }
+                            custom.insert(id, code)
+                        } else if nm == "cellXfs" && token.kind is .StartTag {
+                            in_cell_xfs = true
+                        } else if nm == "xf" && in_cell_xfs {
+                            let id_s = attr_str(token, buf, "numFmtId")
+                            let id = std.num.parse_u32(id_s) catch { _ => 0u32 }
+                            xf_fmt_ids.push(id)
+                        }
+                    }
+                    .EndTag => {
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "cellXfs" { in_cell_xfs = false }
+                        if depth > 0u32 { depth -= 1u32 }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    .Ok((custom, xf_fmt_ids))
+}
+
+fn parse_rels(xml_bytes: [u8]) -> Map<str, str> {
+    let rels = Map.new<str, str>()
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    loop {
+        let step = (try sc.next()).ok() ?? { break }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                if token.kind is .StartTag | .EmptyTag {
+                    let buf = sc.buffer()
+                    let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                    if nm == "Relationship" {
+                        let id = attr_str(token, buf, "Id")
+                        let target = attr_str(token, buf, "Target")
+                        if !id.is_empty() && !target.is_empty() {
+                            rels.insert(id, target)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rels
+}
+
+fn normalize_zip_part(base_dir: str, target: str) -> Result<str, DocError> {
+    let raw = if target.starts_with("/") {
+        let tb: [u8] = target
+        slice_bytes_str(tb, 1u64, tb.len)
+    } else if base_dir.is_empty() {
+        target.clone()
+    } else {
+        "${base_dir}/${target}"
+    }
+    if calc_security.validate_relative_path(raw) is .Err(_) {
+        return .Err(.Malformed)
+    }
+    .Ok(raw)
+}
+
+fn parse_sheet_xml(
+    xml_bytes: [u8],
+    name: str,
+    sheet_id: u32,
+    shared: [str],
+    custom_fmts: Map<u32, str>,
+    xf_fmts: [u32],
+    budgets: calc_security.LoadBudgets,
+) -> Result<SheetDoc, DocError> {
+    let sh = SheetDoc.new(name, sheet_id)
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    let in_c = false
+    let in_v = false
+    let in_f = false
+    let in_t = false
+    let c_ref = ""
+    let c_type = ""
+    let c_style: u32 = 0u32
+    let v_buf = ""
+    let f_buf = ""
+    let depth: u32 = 0u32
+    loop {
+        let step = (try sc.next()).ok() ?? { return .Err(.XmlFailed) }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let is_empty = token.kind is .EmptyTag
+                        if !is_empty {
+                            depth += 1u32
+                            if depth > budgets.max_xml_depth { return .Err(.BudgetExceeded) }
+                        }
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "c" && !is_empty {
+                            in_c = true
+                            c_ref = attr_str(token, buf, "r")
+                            c_type = attr_str(token, buf, "t")
+                            let ss = attr_str(token, buf, "s")
+                            c_style = std.num.parse_u32(ss) catch { _ => 0u32 }
+                            v_buf = ""; f_buf = ""
+                        } else if nm == "v" && in_c && !is_empty {
+                            in_v = true
+                        } else if nm == "f" && in_c && !is_empty {
+                            in_f = true
+                        } else if nm == "t" && in_c && !is_empty {
+                            in_t = true
+                        } else if nm == "mergeCell" {
+                            let mr = attr_str(token, buf, "ref")
+                            if parse_range_bounds(mr) is .Some((t, l, b, r)) {
+                                sh.merged.push(MergedRange { top: t, left: l, bottom: b, right: r })
+                            }
+                        } else if nm == "col" {
+                            let mn = std.num.parse_u32(attr_str(token, buf, "min")) catch { _ => 0u32 }
+                            let mx = std.num.parse_u32(attr_str(token, buf, "max")) catch { _ => mn }
+                            let w = std.num.parse_f64(attr_str(token, buf, "width")) catch { _ => 0.0 }
+                            if mn > 0u32 && w > 0.0 && mx >= mn && mx - mn < 256u32 {
+                                for cc in mn..(mx + 1u32) { sh.col_widths.insert(cc, w) }
+                            }
+                        } else if nm == "row" {
+                            let rn = std.num.parse_u32(attr_str(token, buf, "r")) catch { _ => 0u32 }
+                            let ht = std.num.parse_f64(attr_str(token, buf, "ht")) catch { _ => 0.0 }
+                            if rn > 0u32 && ht > 0.0 { sh.row_heights.insert(rn, ht) }
+                        }
+                    }
+                    .Text => {
+                        let txt = xml.decode(token.content(buf))
+                        if in_v || in_t { v_buf.push(txt) }
+                        else if in_f { f_buf.push(txt) }
+                    }
+                    .Cdata => {
+                        let txt = slice_bytes_str(token.content(buf), 0u64, token.content(buf).len)
+                        if in_v || in_t { v_buf.push(txt) }
+                        else if in_f { f_buf.push(txt) }
+                    }
+                    .EndTag => {
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "v" { in_v = false }
+                        else if nm == "f" { in_f = false }
+                        else if nm == "t" { in_t = false }
+                        else if nm == "c" && in_c {
+                            in_c = false
+                            if calc_value.parse_a1(c_ref) is .Some((row, col, _, _)) {
+                                let val = decode_xlsx_cell_val(c_type, v_buf, shared)
+                                let fmt_id = if c_style.to_u64() < xf_fmts.len { xf_fmts[c_style.to_u64()] } else { 0u32 }
+                                let nf = custom_fmts.get_cloned(fmt_id) ?? builtin_num_fmt(fmt_id)
+                                let f_full = if f_buf.is_empty() { "" }
+                                    else if f_buf.starts_with("=") { f_buf.clone() }
+                                    else { "=${f_buf}" }
+                                let orig = if f_full.is_empty() { CellOrigin.Entered }
+                                    else if val.is_empty() { CellOrigin.OutOfDate }
+                                    else { CellOrigin.FromFile }
+                                if !val.is_empty() || !f_full.is_empty() {
+                                    sh.cells.push(CellDoc {
+                                        row, col, value: val, formula: f_full, num_fmt: nf, style_idx: c_style, origin: orig
+                                    })
+                                }
+                            }
+                        }
+                        if depth > 0u32 { depth -= 1u32 }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    .Ok(sh)
+}
+
+fn decode_xlsx_cell_val(t: str, raw: str, shared: [str]) -> calc_value.CellValue {
+    if raw.is_empty() { return .Empty }
+    match t {
+        "s" => {
+            let idx = std.num.parse_u64(raw.trim()) catch { _ => return .Error { e: .Value } }
+            if idx < shared.len { calc_value.val_text(shared[idx]) } else { .Error { e: .Value } }
+        }
+        "str" | "inlineStr" => calc_value.val_text(raw)
+        "b" => calc_value.val_bool(raw.trim() == "1" || calc_value.ascii_eq_ci(raw.trim(), "TRUE"))
+        "e" => .Error { e: calc_value.ExcelError.from_spelling(raw.trim()) ?? .Value }
+        _ => {
+            let x = std.num.parse_f64(raw.trim()) catch { _ => return calc_value.val_text(raw) }
+            calc_value.val_num(x)
+        }
+    }
+}
+
+fn parse_range_bounds(r: str) -> Option<(u32, u32, u32, u32)> {
+    let b: [u8] = r
+    let colon: i64 = -1i64
+    for i in 0u64..b.len { if b[i] == 58u8 { colon = i.to_i64(); break } }
+    if colon < 0i64 { return .None }
+    let p1 = slice_bytes_str(b, 0u64, colon.to_u64())
+    let p2 = slice_bytes_str(b, colon.to_u64() + 1u64, b.len)
+    let .Some((r1, c1, _, _)) = calc_value.parse_a1(p1) else { return .None }
+    let .Some((r2, c2, _, _)) = calc_value.parse_a1(p2) else { return .None }
+    .Some((r1, c1, r2, c2))
+}
+
+/// Reads an `.xlsx` or `.xlsm` byte buffer into `WorkbookDoc` with full security budgets.
+pub fn read_xlsx(data: [u8], budgets: calc_security.LoadBudgets) -> Result<WorkbookDoc, DocError> {
+    if data.len > budgets.max_archive_bytes { return .Err(.BudgetExceeded) }
+    // Check if encrypted CFB package wrapping `EncryptionInfo` (Review C-15)
+    if data.len >= 8u64 && data[0u64] == 0xD0u8 && data[1u64] == 0xCFu8 {
+        let cfb = CfbArchive.parse(data, budgets)?
+        if cfb.read_stream("EncryptionInfo", budgets) is .Ok(info) {
+            let spins = inspect_encryption_info(info.view_of(), budgets)?
+            let doc = WorkbookDoc.new()
+            doc.encrypted = true
+            doc.spin_count = spins
+            doc.warnings.push("encrypted OOXML package (spinCount=${spins})")
+            return .Ok(doc)
+        }
+        return .Err(.UnsupportedFormat)
+    }
+    let opts = zip_opts_from(budgets)
+    let archive = (try zip.Archive.from_bytes_with(data, opts)).ok() ?? { return .Err(.ZipFailed) }
+    let doc = WorkbookDoc.new()
+    doc.sheets = []
+    doc.format_tag = "xlsx"
+
+    // Uniform VBA detection (Review C-01)
+    if opt_bytes(archive, "xl/vbaProject.bin", opts) is .Some(vb) {
+        doc.vba.has_vba = true
+        doc.vba.raw_bin = vb
+        doc.format_tag = "xlsm"
+    }
+
+    let shared: Vec<str> = []
+    if opt_bytes(archive, "xl/sharedStrings.xml", opts) is .Some(ss) {
+        shared = parse_shared_strings(ss.view_of(), budgets)?
+    }
+
+    let custom_fmts = Map.new<u32, str>()
+    let xf_fmts: Vec<u32> = []
+    if opt_bytes(archive, "xl/styles.xml", opts) is .Some(st) {
+        let (cf, xf) = parse_styles_numfmts(st.view_of(), budgets)?
+        custom_fmts = cf
+        xf_fmts = xf
+    }
+    doc.num_fmts = custom_fmts.clone()
+
+    let wb_rels = Map.new<str, str>()
+    if opt_bytes(archive, "xl/_rels/workbook.xml.rels", opts) is .Some(rb) {
+        wb_rels = parse_rels(rb.view_of())
+    }
+
+    let wb_bytes = opt_bytes(archive, "xl/workbook.xml", opts) ?? { return .Err(.Malformed) }
+    let sheet_list: Vec<(str, u32, str)> = []
+    let sc = xml.Scanner.new()
+    sc.push(wb_bytes.view_of())
+    sc.finish()
+    let in_def = false
+    let def_name = ""
+    let def_text = ""
+    loop {
+        let step = (try sc.next()).ok() ?? { return .Err(.XmlFailed) }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "workbookPr" {
+                            let d1904 = attr_str(token, buf, "date1904")
+                            if d1904 == "1" || calc_value.ascii_eq_ci(d1904, "true") {
+                                doc.date_sys = .System1904
+                            }
+                        } else if nm == "sheet" {
+                            let sname = attr_str(token, buf, "name")
+                            let sid = std.num.parse_u32(attr_str(token, buf, "sheetId")) catch { _ => (sheet_list.len() + 1u64).to_u32() }
+                            let rid = attr_str(token, buf, "id")
+                            let tgt = wb_rels.get_cloned(rid) ?? "worksheets/sheet${sheet_list.len() + 1u64}.xml"
+                            let path = normalize_zip_part("xl", tgt)?
+                            sheet_list.push((sname, sid, path))
+                        } else if nm == "definedName" && token.kind is .StartTag {
+                            in_def = true
+                            def_name = attr_str(token, buf, "name")
+                            def_text = ""
+                        }
+                    }
+                    .Text => if in_def { def_text.push(xml.decode(token.content(buf))) }
+                    .EndTag => {
+                        let nm = slice_bytes_str(token.local(buf), 0u64, token.local(buf).len)
+                        if nm == "definedName" && in_def {
+                            in_def = false
+                            if !def_name.is_empty() && !def_text.is_empty() {
+                                doc.defined_names.push(DefinedNameDoc { name: def_name.clone(), formula: def_text.clone() })
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for entry in sheet_list {
+        let (sname, sid, spath) = entry
+        if opt_bytes(archive, spath, opts) is .Some(sb) {
+            let sh = parse_sheet_xml(sb.view_of(), sname, sid, shared.view_of(), custom_fmts, xf_fmts.view_of(), budgets)?
+            doc.sheets.push(sh)
+        }
+    }
+
+    // Validate drawing anchors if any drawings exist (Review C-16)
+    for e in archive.entries() {
+        if e.path.starts_with("xl/drawings/") && e.path.ends_with(".xml") {
+            if opt_bytes(archive, e.path, opts) is .Some(db) {
+                let anchors = parse_drawing_anchors(db.view_of(), budgets)?
+                if doc.sheets.len() > 0u64 {
+                    for an in anchors { doc.sheets[0u64].drawings.push(an.clone()) }
+                }
+            }
+        }
+    }
+    .Ok(doc)
+}
+
+fn push_escaped_text(mut out: str, s: str) {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    xml.escape_text(mut buf, s)
+    out.push((try buf.to_str()).ok() ?? "")
+}
+
+/// Deterministic pure-Blood `.xlsx` writer producing a valid OOXML archive via `pkg/zip`.
+pub fn write_xlsx(doc: WorkbookDoc) -> Result<Vec<u8>, DocError> {
+    let arch = zip.Archive.new()
+    let ct = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+    ct.push("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
+    ct.push("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+    ct.push("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    ct.push("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
+    for i in 0u64..doc.sheets.len() {
+        ct.push("<Override PartName=\"/xl/worksheets/sheet${i + 1u64}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+    }
+    ct.push("</Types>")
+    (try arch.put("[Content_Types].xml", ct, .Deflated)).ok() ?? { return .Err(.ZipFailed) }
+
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    root_rels.push("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")
+    (try arch.put("_rels/.rels", root_rels, .Deflated)).ok() ?? { return .Err(.ZipFailed) }
+
+    let wb = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+    if doc.date_sys is .System1904 { wb.push("<workbookPr date1904=\"1\"/>") }
+    wb.push("<sheets>")
+    let wbr = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    for i in 0u64..doc.sheets.len() {
+        let sh = doc.sheets[i]
+        wb.push("<sheet name=\"")
+        push_escaped_text(mut wb, sh.name)
+        wb.push("\" sheetId=\"${sh.sheet_id}\" r:id=\"rId${i + 1u64}\"/>")
+        wbr.push("<Relationship Id=\"rId${i + 1u64}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${i + 1u64}.xml\"/>")
+    }
+    wb.push("</sheets>")
+    if doc.defined_names.len() > 0u64 {
+        wb.push("<definedNames>")
+        for dn in doc.defined_names {
+            wb.push("<definedName name=\"")
+            push_escaped_text(mut wb, dn.name)
+            wb.push("\">")
+            push_escaped_text(mut wb, dn.formula)
+            wb.push("</definedName>")
+        }
+        wb.push("</definedNames>")
+    }
+    wb.push("</workbook>")
+    wbr.push("</Relationships>")
+    (try arch.put("xl/workbook.xml", wb, .Deflated)).ok() ?? { return .Err(.ZipFailed) }
+    (try arch.put("xl/_rels/workbook.xml.rels", wbr, .Deflated)).ok() ?? { return .Err(.ZipFailed) }
+
+    for i in 0u64..doc.sheets.len() {
+        let sh = doc.sheets[i]
+        let sx = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+        // Group cells by row order
+        let rows_seen = Map.new<u32, Vec<CellDoc>>()
+        let row_order: Vec<u32> = []
+        for c in sh.cells {
+            if !rows_seen.contains(c.row) {
+                row_order.push(c.row)
+                rows_seen.insert(c.row, [])
+            }
+            let lst = rows_seen.get_cloned(c.row) ?? []
+            lst.push(c.clone())
+            rows_seen.insert(c.row, lst)
+        }
+        for rn in row_order {
+            sx.push("<row r=\"${rn}\">")
+            let cells = rows_seen.get_cloned(rn) ?? []
+            for c in cells {
+                let addr = calc_value.format_a1(c.row, c.col)
+                match c.value {
+                    .Text { s } => {
+                        sx.push("<c r=\"${addr}\" t=\"inlineStr\">")
+                        if !c.formula.is_empty() {
+                            sx.push("<f>")
+                            let fx = if c.formula.starts_with("=") { slice_bytes_str(c.formula, 1u64, c.formula.len()) } else { c.formula }
+                            push_escaped_text(mut sx, fx)
+                            sx.push("</f>")
+                        }
+                        sx.push("<is><t>")
+                        push_escaped_text(mut sx, s)
+                        sx.push("</t></is></c>")
+                    }
+                    .Bool { b } => {
+                        sx.push("<c r=\"${addr}\" t=\"b\">")
+                        if !c.formula.is_empty() {
+                            sx.push("<f>")
+                            let fx = if c.formula.starts_with("=") { slice_bytes_str(c.formula, 1u64, c.formula.len()) } else { c.formula }
+                            push_escaped_text(mut sx, fx)
+                            sx.push("</f>")
+                        }
+                        sx.push("<v>${if b { "1" } else { "0" }}</v></c>")
+                    }
+                    .Error { e } => {
+                        sx.push("<c r=\"${addr}\" t=\"e\"><v>${e.spelling()}</v></c>")
+                    }
+                    .Number { v } => {
+                        sx.push("<c r=\"${addr}\">")
+                        if !c.formula.is_empty() {
+                            sx.push("<f>")
+                            let fx = if c.formula.starts_with("=") { slice_bytes_str(c.formula, 1u64, c.formula.len()) } else { c.formula }
+                            push_escaped_text(mut sx, fx)
+                            sx.push("</f>")
+                        }
+                        sx.push("<v>${v}</v></c>")
+                    }
+                    _ => {
+                        if !c.formula.is_empty() {
+                            sx.push("<c r=\"${addr}\"><f>")
+                            let fx = if c.formula.starts_with("=") { slice_bytes_str(c.formula, 1u64, c.formula.len()) } else { c.formula }
+                            push_escaped_text(mut sx, fx)
+                            sx.push("</f></c>")
+                        }
+                    }
+                }
+            }
+            sx.push("</row>")
+        }
+        sx.push("</sheetData></worksheet>")
+        (try arch.put("xl/worksheets/sheet${i + 1u64}.xml", sx, .Deflated)).ok() ?? { return .Err(.ZipFailed) }
+    }
+    let out = zip.Archive.to_bytes(arch)
+    let vec: Vec<u8> = Vec.with_capacity<u8>(out.len())
+    for b in out.view_of() { vec.push(b) }
+    .Ok(vec)
+}

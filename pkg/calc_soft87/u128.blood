@@ -1,0 +1,196 @@
+namespace calc_soft87
+
+/// Zero-allocation 128-bit unsigned integer for exact x87 arithmetic and 128-bit float math.
+@derive(Copy, Eq)
+pub struct U128 {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub const U128_ZERO: U128 = U128 { lo: 0u64, hi: 0u64 }
+pub const U128_ONE: U128 = U128 { lo: 1u64, hi: 0u64 }
+pub const U128_MAX: U128 = U128 { lo: 0xFFFF_FFFF_FFFF_FFFFu64, hi: 0xFFFF_FFFF_FFFF_FFFFu64 }
+
+@inline(always)
+pub fn u128_from_u64(x: u64) -> U128 { U128 { lo: x, hi: 0u64 } }
+
+@inline(always)
+pub fn u128_from_parts(hi: u64, lo: u64) -> U128 { U128 { lo, hi } }
+
+@inline(always)
+pub fn u128_is_zero(a: U128) -> bool { a.lo == 0u64 && a.hi == 0u64 }
+
+@inline(always)
+pub fn u128_eq(a: U128, b: U128) -> bool { a.lo == b.lo && a.hi == b.hi }
+
+@inline(always)
+pub fn u128_cmp(a: U128, b: U128) -> Ordering {
+    if a.hi < b.hi { .Less }
+    else if a.hi > b.hi { .Greater }
+    else if a.lo < b.lo { .Less }
+    else if a.lo > b.lo { .Greater }
+    else { .Equal }
+}
+
+@inline(always)
+pub fn u128_lt(a: U128, b: U128) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+@inline(always)
+pub fn u128_gt(a: U128, b: U128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo)
+}
+
+@inline(always)
+pub fn u128_ge(a: U128, b: U128) -> bool { !u128_lt(a, b) }
+
+@inline(always)
+@overflow(wrap)
+pub fn u128_add(a: U128, b: U128) -> U128 {
+    let lo = a.lo + b.lo
+    let carry = if lo < a.lo { 1u64 } else { 0u64 }
+    U128 { lo, hi: a.hi + b.hi + carry }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn u128_add_carry(a: U128, b: U128) -> (U128, bool) {
+    let lo = a.lo + b.lo
+    let c0 = if lo < a.lo { 1u64 } else { 0u64 }
+    let t = a.hi + b.hi
+    let c1 = t < a.hi
+    let hi = t + c0
+    let c2 = c1 || (c0 != 0u64 && hi == 0u64)
+    (U128 { lo, hi }, c2)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn u128_sub(a: U128, b: U128) -> U128 {
+    let lo = a.lo - b.lo
+    let borrow = if a.lo < b.lo { 1u64 } else { 0u64 }
+    U128 { lo, hi: a.hi - b.hi - borrow }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn u128_shl(a: U128, s: u32) -> U128 {
+    if s == 0u32 { return a }
+    if s >= 128u32 { return U128_ZERO }
+    if s >= 64u32 {
+        return U128 { lo: 0u64, hi: a.lo << (s - 64u32) }
+    }
+    U128 { lo: a.lo << s, hi: (a.hi << s) | (a.lo >> (64u32 - s)) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn u128_shr(a: U128, s: u32) -> U128 {
+    if s == 0u32 { return a }
+    if s >= 128u32 { return U128_ZERO }
+    if s >= 64u32 {
+        return U128 { lo: a.hi >> (s - 64u32), hi: 0u64 }
+    }
+    U128 { lo: (a.lo >> s) | (a.hi << (64u32 - s)), hi: a.hi >> s }
+}
+
+@inline(always)
+pub fn u128_and(a: U128, b: U128) -> U128 { U128 { lo: a.lo & b.lo, hi: a.hi & b.hi } }
+
+@inline(always)
+pub fn u128_or(a: U128, b: U128) -> U128 { U128 { lo: a.lo | b.lo, hi: a.hi | b.hi } }
+
+@inline(always)
+pub fn u128_leading_zeros(a: U128) -> u32 {
+    if a.hi != 0u64 { a.hi.leading_zeros().to_u32() }
+    else { 64u32 + a.lo.leading_zeros().to_u32() }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn u128_mul_u64_pair(a: u64, b: u64) -> U128 {
+    let w = a.mul_wide(b)
+    U128 { lo: w.lo, hi: w.hi }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn u128_mul(a: U128, b: U128) -> U128 {
+    let w = a.lo.mul_wide(b.lo)
+    let hi = w.hi + a.lo * b.hi + a.hi * b.lo
+    U128 { lo: w.lo, hi }
+}
+
+/// High 128 bits of exact 256-bit product `a * b`.
+@overflow(wrap)
+pub fn u128_mul_hi(a: U128, b: U128) -> U128 {
+    let p00 = a.lo.mul_wide(b.lo)
+    let p01 = a.lo.mul_wide(b.hi)
+    let p10 = a.hi.mul_wide(b.lo)
+    let p11 = a.hi.mul_wide(b.hi)
+    // limb1 = p00.hi + p01.lo + p10.lo
+    let mid = u128_add(u128_add(u128_from_u64(p00.hi), u128_from_u64(p01.lo)), u128_from_u64(p10.lo))
+    let carry1 = u128_from_u64(mid.hi)
+    let hi_sum = u128_add(u128_add(u128_from_u64(p01.hi), u128_from_u64(p10.hi)), carry1)
+    u128_add(hi_sum, U128 { lo: p11.lo, hi: p11.hi })
+}
+
+/// Exact `(quotient, remainder)` of 128-bit `n` divided by 64-bit `d` (d > 0).
+@overflow(wrap)
+pub fn u128_div_rem_u64(n: U128, d: u64) -> (U128, u64) {
+    let q_hi = n.hi / d
+    let r_hi = n.hi % d
+    let (q_lo, r_lo) = std.u64.div_rem_wide(std.u64.Wide { hi: r_hi, lo: n.lo }, d) catch { _ => (0u64, 0u64) }
+    (U128 { lo: q_lo, hi: q_hi }, r_lo)
+}
+
+/// Exact `(quotient, remainder)` of 128-bit `n` divided by 128-bit `d` (d > 0), restoring shift-subtract.
+@overflow(wrap)
+pub fn u128_div_rem(n: U128, d: U128) -> (U128, U128) {
+    if d.hi == 0u64 {
+        let (q, r) = u128_div_rem_u64(n, d.lo)
+        return (q, u128_from_u64(r))
+    }
+    if u128_lt(n, d) { return (U128_ZERO, n) }
+    if u128_eq(n, d) { return (U128_ONE, U128_ZERO) }
+    let q = U128_ZERO
+    let r = U128_ZERO
+    let i: u32 = 128u32
+    while i > 0u32 {
+        i -= 1u32
+        r = u128_shl(r, 1u32)
+        let bit = if i >= 64u32 { (n.hi >> (i - 64u32)) & 1u64 } else { (n.lo >> i) & 1u64 }
+        r.lo = r.lo | bit
+        if u128_ge(r, d) {
+            r = u128_sub(r, d)
+            if i >= 64u32 { q.hi = q.hi | (1u64 << (i - 64u32)) }
+            else { q.lo = q.lo | (1u64 << i) }
+        }
+    }
+    (q, r)
+}
+
+@overflow(wrap)
+pub fn u128_checked_mul(a: U128, b: U128) -> Option<U128> {
+    if u128_is_zero(a) || u128_is_zero(b) { return .Some(U128_ZERO) }
+    if a.hi != 0u64 && b.hi != 0u64 { return .None }
+    let p00 = a.lo.mul_wide(b.lo)
+    let cross1 = a.lo.mul_wide(b.hi)
+    if cross1.hi != 0u64 { return .None }
+    let cross2 = a.hi.mul_wide(b.lo)
+    if cross2.hi != 0u64 { return .None }
+    let hi1 = p00.hi + cross1.lo
+    if hi1 < p00.hi { return .None }
+    let hi2 = hi1 + cross2.lo
+    if hi2 < hi1 { return .None }
+    .Some(U128 { lo: p00.lo, hi: hi2 })
+}
+
+/// Bit mask `(1 << shift) - 1` for `0 <= shift <= 128`.
+@overflow(wrap)
+pub fn u128_low_mask(shift: u32) -> U128 {
+    if shift == 0u32 { return U128_ZERO }
+    if shift >= 128u32 { return U128_MAX }
+    u128_sub(u128_shl(U128_ONE, shift), U128_ONE)
+}

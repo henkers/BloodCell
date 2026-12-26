@@ -1,0 +1,529 @@
+namespace calc_func
+
+// Statistical and Engineering Excel functions.
+// `GEOMEAN` delegates to `calc_soft87.excel_geomean` with Review PR-4A `+Inf -> #NUM!` fix.
+
+fn mean_f64(xs: [f64]) -> f64 {
+    let s = 0.0
+    for x in xs { s = s + x }
+    s / xs.len.to_f64()
+}
+
+fn variance_f64(xs: [f64], sample: bool) -> Result<f64, calc_value.ExcelError> {
+    let n = xs.len
+    if sample && n < 2u64 { return .Err(.Div0) }
+    if !sample && n < 1u64 { return .Err(.Div0) }
+    let mu = mean_f64(xs)
+    let ss = 0.0
+    for x in xs { let d = x - mu; ss = ss + d * d }
+    let denom = if sample { (n - 1u64).to_f64() } else { n.to_f64() }
+    calc_value.checked_number(ss / denom)
+}
+
+fn percentile_inc(sorted: [f64], k: f64) -> Result<f64, calc_value.ExcelError> {
+    if sorted.len == 0u64 || k < 0.0 || k > 1.0 { return .Err(.Num) }
+    if sorted.len == 1u64 { return .Ok(sorted[0u64]) }
+    let pos = k * (sorted.len - 1u64).to_f64()
+    let lo = pos.floor().to_u64()
+    let frac = pos - lo.to_f64()
+    if lo + 1u64 >= sorted.len { return .Ok(sorted[lo]) }
+    calc_value.checked_number(sorted[lo] + frac * (sorted[lo + 1u64] - sorted[lo]))
+}
+
+/// Lanczos approximation for ln(Gamma(x)), accurate to ~1e-13 across x > 0.
+fn ln_gamma(x: f64) -> f64 {
+    let coef: [f64] = [
+        676.5203681218851, -1259.1392167224028, 771.32342877765313,
+        -176.61502916214059, 12.507343278686905, -0.13857109526572012,
+        9.9843695780195716e-6, 1.5056327351493116e-7,
+    ]
+    if x < 0.5 {
+        return std.f64.ln(std.f64.PI / std.f64.sin(std.f64.PI * x)) - ln_gamma(1.0 - x)
+    }
+    let z = x - 1.0
+    let a = 0.99999999999980993
+    for i in 0u64..8u64 {
+        a = a + coef[i] / (z + (i + 1u64).to_f64())
+    }
+    let t = z + 7.5
+    0.5 * std.f64.ln(2.0 * std.f64.PI) + (z + 0.5) * std.f64.ln(t) - t + std.f64.ln(a)
+}
+
+/// Abramowitz-Stegun 7.1.26 erf(x) (~1.5e-7 absolute error; pure Blood).
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 }
+    let ax = x.abs()
+    let t = 1.0 / (1.0 + 0.3275911 * ax)
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * std.f64.exp(-ax * ax)
+    sign * y
+}
+
+fn norm_s_cdf(z: f64) -> f64 {
+    0.5 * (1.0 + erf_approx(z / std.f64.sqrt(2.0)))
+}
+
+fn norm_s_pdf(z: f64) -> f64 {
+    std.f64.exp(-0.5 * z * z) / std.f64.sqrt(2.0 * std.f64.PI)
+}
+
+/// Acklam rational approximation for inverse standard normal CDF (~1.15e-9 error).
+fn norm_s_inv(p: f64) -> Result<f64, calc_value.ExcelError> {
+    if p <= 0.0 || p >= 1.0 { return .Err(.Num) }
+    let plow = 0.02425
+    let phigh = 1.0 - plow
+    if p < plow {
+        let q = std.f64.sqrt(-2.0 * std.f64.ln(p))
+        let num = (((((-7.784894002430293e-3 * q - 0.3223964580411365) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783)
+        let den = ((((7.784695709041462e-3 * q + 0.3224671290700398) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0)
+        return .Ok(num / den)
+    }
+    if p > phigh {
+        let q = std.f64.sqrt(-2.0 * std.f64.ln(1.0 - p))
+        let num = (((((-7.784894002430293e-3 * q - 0.3223964580411365) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783)
+        let den = ((((7.784695709041462e-3 * q + 0.3224671290700398) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0)
+        return .Ok(-num / den)
+    }
+    let q = p - 0.5
+    let r = q * q
+    let num = (((((-39.69683028665376 * r + 220.9460984245205) * r - 275.9285104469687) * r + 138.3577518672690) * r - 30.66479806614716) * r + 2.506628277459239) * q
+    let den = (((((-54.47609879822406 * r + 161.5858368580409) * r - 155.6989798598866) * r + 66.80131188771972) * r - 13.28068155288572) * r + 1.0)
+    .Ok(num / den)
+}
+
+fn parse_complex(s: str) -> Result<(f64, f64), calc_value.ExcelError> {
+    let t = s.trim()
+    if t.is_empty() { return .Ok((0.0, 0.0)) }
+    if t == "i" || t == "+i" || t == "j" || t == "+j" { return .Ok((0.0, 1.0)) }
+    if t == "-i" || t == "-j" { return .Ok((0.0, -1.0)) }
+    let b: [u8] = t
+    let last = b[b.len - 1u64]
+    if last != 105u8 && last != 106u8 {
+        let .Some(re) = parse_excel_number_str(t) else { return .Err(.Num) }
+        return .Ok((re, 0.0))
+    }
+    // Find split '+' or '-' not preceded by 'e'/'E'
+    let split: i64 = -1i64
+    let i = b.len - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        if (b[i] == 43u8 || b[i] == 45u8) && (i == 0u64 || (b[i - 1u64] != 101u8 && b[i - 1u64] != 69u8)) {
+            split = i.to_i64()
+            break
+        }
+    }
+    if split <= 0i64 {
+        let im_s = slice_str(t, 0u64, b.len - 1u64)
+        let im = if im_s.is_empty() || im_s == "+" { 1.0 }
+            else if im_s == "-" { -1.0 }
+            else { parse_excel_number_str(im_s) ?? { return .Err(.Num) } }
+        return .Ok((0.0, im))
+    }
+    let su = split.to_u64()
+    let re = parse_excel_number_str(slice_str(t, 0u64, su)) ?? { return .Err(.Num) }
+    let im_s = slice_str(t, su, b.len - 1u64)
+    let im = if im_s == "+" { 1.0 }
+        else if im_s == "-" { -1.0 }
+        else { parse_excel_number_str(im_s) ?? { return .Err(.Num) } }
+    .Ok((re, im))
+}
+
+fn format_complex(re: f64, im: f64) -> str {
+    let r = calc_value.normalize_zero(re)
+    let ii = calc_value.normalize_zero(im)
+    if ii == 0.0 { return calc_value.format_excel_number(r) }
+    let im_part = if ii == 1.0 { "i" }
+        else if ii == -1.0 { "-i" }
+        else { "${calc_value.format_excel_number(ii)}i" }
+    if r == 0.0 { return im_part }
+    let rs = calc_value.format_excel_number(r)
+    if ii > 0.0 { "${rs}+${im_part}" } else { "${rs}${im_part}" }
+}
+
+fn convert_to_si(val: f64, unit: str) -> Option<(u8, f64)> {
+    // Category tags: 1=length(m), 2=mass(g), 3=time(s), 4=speed(m/s), 5=info(bit)
+    match unit {
+        "m" => .Some((1u8, val))
+        "km" => .Some((1u8, val * 1000.0))
+        "cm" => .Some((1u8, val * 0.01))
+        "mm" => .Some((1u8, val * 0.001))
+        "mi" => .Some((1u8, val * 1609.344))
+        "yd" => .Some((1u8, val * 0.9144))
+        "ft" => .Some((1u8, val * 0.3048))
+        "in" => .Some((1u8, val * 0.0254))
+        "g" => .Some((2u8, val))
+        "kg" => .Some((2u8, val * 1000.0))
+        "mg" => .Some((2u8, val * 0.001))
+        "lbm" => .Some((2u8, val * 453.59237))
+        "ozm" => .Some((2u8, val * 28.349523125))
+        "sec" => .Some((3u8, val))
+        "mn" => .Some((3u8, val * 60.0))
+        "hr" => .Some((3u8, val * 3600.0))
+        "day" => .Some((3u8, val * 86400.0))
+        "yr" => .Some((3u8, val * 31557600.0))
+        "bit" => .Some((5u8, val))
+        "byte" => .Some((5u8, val * 8.0))
+        _ => .None
+    }
+}
+
+pub fn eval_stats_eng(name: str, args: [calc_value.CellValue], env: FuncEnv) -> Option<calc_value.CellValue> {
+    match name {
+        "COUNT" => {
+            let n: u64 = 0u64
+            for a in args {
+                match a {
+                    .Array { arr } => { for c in arr.cells { if c is .Number { .. } { n += 1u64 } } }
+                    .Number { .. } | .Bool { .. } => n += 1u64
+                    .Text { s } => if parse_excel_number_str(s) is .Some(_) { n += 1u64 }
+                    _ => {}
+                }
+            }
+            .Some(calc_value.val_num(n.to_f64()))
+        }
+        "COUNTA" => {
+            let n: u64 = 0u64
+            for a in args {
+                match a {
+                    .Array { arr } => { for c in arr.cells { if !(c is .Empty) { n += 1u64 } } }
+                    .Empty | .Missing => {}
+                    _ => n += 1u64
+                }
+            }
+            .Some(calc_value.val_num(n.to_f64()))
+        }
+        "COUNTBLANK" => {
+            let n: u64 = 0u64
+            for a in args {
+                for c in flatten_values(a) {
+                    if c is .Empty { n += 1u64 }
+                    else if c is .Text { s } { if s.is_empty() { n += 1u64 } }
+                }
+            }
+            .Some(calc_value.val_num(n.to_f64()))
+        }
+        "COUNTIF" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let crit = first_scalar(args[1u64])
+            let n: u64 = 0u64
+            for c in flatten_values(args[0u64]) { if criteria_matches(c, crit) { n += 1u64 } }
+            .Some(calc_value.val_num(n.to_f64()))
+        }
+        "COUNTIFS" => {
+            if args.len < 2u64 || (args.len % 2u64) != 0u64 { return .Some(.Error { e: .Value }) }
+            let first = flatten_values(args[0u64])
+            let n = first.len()
+            let pairs = args.len / 2u64
+            let hits: u64 = 0u64
+            for i in 0u64..n {
+                let ok = true
+                for p in 0u64..pairs {
+                    let cr = flatten_values(args[p * 2u64])
+                    let cv = first_scalar(args[p * 2u64 + 1u64])
+                    if i >= cr.len() || !criteria_matches(cr[i], cv) { ok = false; break }
+                }
+                if ok { hits += 1u64 }
+            }
+            .Some(calc_value.val_num(hits.to_f64()))
+        }
+        "AVERAGE" | "AVERAGEA" => {
+            match collect_numbers(args, name == "AVERAGEA") {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => if xs.len() == 0u64 { .Some(.Error { e: .Div0 }) } else { .Some(calc_value.val_num(mean_f64(xs.view_of()))) }
+            }
+        }
+        "AVERAGEIF" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let cr = flatten_values(args[0u64])
+            let crit = first_scalar(args[1u64])
+            let avg_r = if args.len == 3u64 { flatten_values(args[2u64]) } else { cr.clone() }
+            let n = if cr.len() < avg_r.len() { cr.len() } else { avg_r.len() }
+            let sum = 0.0; let cnt: u64 = 0u64
+            for i in 0u64..n {
+                if criteria_matches(cr[i], crit) {
+                    if avg_r[i] is .Number { v } { sum = sum + v; cnt += 1u64 }
+                }
+            }
+            .Some(if cnt == 0u64 { .Error { e: .Div0 } } else { calc_value.val_num(sum / cnt.to_f64()) })
+        }
+        "MAX" | "MAXA" => {
+            match collect_numbers(args, name == "MAXA") {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => {
+                    if xs.len() == 0u64 { return .Some(calc_value.val_num(0.0)) }
+                    let best = xs[0u64]
+                    for x in xs { if x > best { best = x } }
+                    .Some(calc_value.val_num(best))
+                }
+            }
+        }
+        "MIN" | "MINA" => {
+            match collect_numbers(args, name == "MINA") {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => {
+                    if xs.len() == 0u64 { return .Some(calc_value.val_num(0.0)) }
+                    let best = xs[0u64]
+                    for x in xs { if x < best { best = x } }
+                    .Some(calc_value.val_num(best))
+                }
+            }
+        }
+        "MEDIAN" => {
+            match collect_numbers(args, false) {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => {
+                    if xs.len() == 0u64 { return .Some(.Error { e: .Num }) }
+                    sort_f64(mut xs)
+                    let n = xs.len()
+                    let r = if (n % 2u64) == 1u64 { xs[n / 2u64] } else { (xs[n / 2u64 - 1u64] + xs[n / 2u64]) * 0.5 }
+                    .Some(calc_value.val_num(r))
+                }
+            }
+        }
+        "LARGE" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let xs = match collect_range_numbers(args[0u64], false) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let k = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if k < 1i64 || k.to_u64() > xs.len() { return .Some(.Error { e: .Num }) }
+            sort_f64(mut xs)
+            .Some(calc_value.val_num(xs[xs.len() - k.to_u64()]))
+        }
+        "SMALL" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let xs = match collect_range_numbers(args[0u64], false) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let k = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if k < 1i64 || k.to_u64() > xs.len() { return .Some(.Error { e: .Num }) }
+            sort_f64(mut xs)
+            .Some(calc_value.val_num(xs[k.to_u64() - 1u64]))
+        }
+        "PERCENTILE" | "PERCENTILE.INC" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let xs = match collect_range_numbers(args[0u64], false) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let k = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            sort_f64(mut xs)
+            .Some(match percentile_inc(xs.view_of(), k) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "QUARTILE" | "QUARTILE.INC" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let xs = match collect_range_numbers(args[0u64], false) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let q = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if q < 0i64 || q > 4i64 { return .Some(.Error { e: .Num }) }
+            sort_f64(mut xs)
+            .Some(match percentile_inc(xs.view_of(), q.to_f64() * 0.25) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "VAR" | "VAR.S" | "VARA" => {
+            match collect_numbers(args, name == "VARA") {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => .Some(match variance_f64(xs.view_of(), true) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+            }
+        }
+        "VARP" | "VAR.P" | "VARPA" => {
+            match collect_numbers(args, name == "VARPA") {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => .Some(match variance_f64(xs.view_of(), false) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+            }
+        }
+        "STDEV" | "STDEV.S" | "STDEVA" => {
+            match collect_numbers(args, name == "STDEVA") {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => .Some(match variance_f64(xs.view_of(), true) { .Ok(v) => calc_value.val_num(calc_soft87.x87_sqrt(v)), .Err(e) => .Error { e } })
+            }
+        }
+        "STDEVP" | "STDEV.P" | "STDEVPA" => {
+            match collect_numbers(args, name == "STDEVPA") {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => .Some(match variance_f64(xs.view_of(), false) { .Ok(v) => calc_value.val_num(calc_soft87.x87_sqrt(v)), .Err(e) => .Error { e } })
+            }
+        }
+        "GEOMEAN" => {
+            match collect_numbers(args, false) {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => .Some(match calc_soft87.excel_geomean(xs.view_of(), env.mode) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+            }
+        }
+        "HARMEAN" => {
+            match collect_numbers(args, false) {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => {
+                    if xs.len() == 0u64 { return .Some(.Error { e: .Num }) }
+                    let s = 0.0
+                    for x in xs { if x <= 0.0 { return .Some(.Error { e: .Num }) }; s = s + 1.0 / x }
+                    .Some(calc_value.val_num(xs.len().to_f64() / s))
+                }
+            }
+        }
+        "CORREL" | "PEARSON" | "SLOPE" | "INTERCEPT" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let ys = match collect_range_numbers(args[0u64], false) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let xs = match collect_range_numbers(args[1u64], false) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if xs.len() != ys.len() || xs.len() == 0u64 { return .Some(.Error { e: .NA }) }
+            let mx = mean_f64(xs.view_of())
+            let my = mean_f64(ys.view_of())
+            let sxy = 0.0; let sxx = 0.0; let syy = 0.0
+            for i in 0u64..xs.len() {
+                let dx = xs[i] - mx; let dy = ys[i] - my
+                sxy = sxy + dx * dy; sxx = sxx + dx * dx; syy = syy + dy * dy
+            }
+            if name == "SLOPE" {
+                .Some(if sxx == 0.0 { .Error { e: .Div0 } } else { calc_value.val_num(sxy / sxx) })
+            } else if name == "INTERCEPT" {
+                .Some(if sxx == 0.0 { .Error { e: .Div0 } } else { calc_value.val_num(my - (sxy / sxx) * mx) })
+            } else {
+                let d = calc_soft87.x87_sqrt(sxx * syy)
+                .Some(if d == 0.0 { .Error { e: .Div0 } } else { calc_value.val_num(sxy / d) })
+            }
+        }
+        "NORM.S.DIST" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let z = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let cum = match to_bool(args[1u64]) { .Ok(b) => b, .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_num(if cum { norm_s_cdf(z) } else { norm_s_pdf(z) }))
+        }
+        "NORM.DIST" => {
+            if args.len != 4u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let mu = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let sd = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let cum = match to_bool(args[3u64]) { .Ok(b) => b, .Err(e) => return .Some(.Error { e }) }
+            if sd <= 0.0 { return .Some(.Error { e: .Num }) }
+            let z = (x - mu) / sd
+            .Some(calc_value.val_num(if cum { norm_s_cdf(z) } else { norm_s_pdf(z) / sd }))
+        }
+        "NORM.S.INV" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let p = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match norm_s_inv(p) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "NORM.INV" => {
+            if args.len != 3u64 { return .Some(.Error { e: .Value }) }
+            let p = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let mu = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let sd = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if sd <= 0.0 { return .Some(.Error { e: .Num }) }
+            .Some(match norm_s_inv(p) { .Ok(z) => calc_value.val_num(mu + z * sd), .Err(e) => .Error { e } })
+        }
+        "GAMMALN" | "GAMMALN.PRECISE" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(if x <= 0.0 { .Error { e: .Num } } else { calc_value.val_num(ln_gamma(x)) })
+        }
+        "GAMMA" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if x <= 0.0 && x == x.trunc() { return .Some(.Error { e: .Num }) }
+            let lg = ln_gamma(x)
+            if x < 0.0 {
+                let s = std.f64.sin(std.f64.PI * x)
+                let v = std.f64.PI / (s * std.f64.exp(ln_gamma(1.0 - x)))
+                .Some(calc_value.val_num(v))
+            } else {
+                .Some(calc_value.val_num(std.f64.exp(lg)))
+            }
+        }
+        "RANK" | "RANK.EQ" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let target = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let xs = match collect_range_numbers(args[1u64], false) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let asc = if args.len == 3u64 { (match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }) != 0.0 } else { false }
+            let found = false; let rank: u64 = 1u64
+            for x in xs {
+                if x == target { found = true }
+                if asc { if x < target { rank += 1u64 } } else { if x > target { rank += 1u64 } }
+            }
+            .Some(if found { calc_value.val_num(rank.to_f64()) } else { .Error { e: .NA } })
+        }
+        // Engineering functions
+        "BITAND" | "BITOR" | "BITXOR" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let a = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let b = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if a < 0i64 || b < 0i64 || a > 281_474_976_710_655i64 || b > 281_474_976_710_655i64 { return .Some(.Error { e: .Num }) }
+            let r = match name { "BITAND" => a & b, "BITOR" => a | b, _ => a ^ b }
+            .Some(calc_value.val_num(r.to_f64()))
+        }
+        "BITLSHIFT" | "BITRSHIFT" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let a = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let sh = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if a < 0i64 || a > 281_474_976_710_655i64 || sh < -53i64 || sh > 53i64 { return .Some(.Error { e: .Num }) }
+            let ua = a.to_u64()
+            let r = if name == "BITLSHIFT" {
+                if sh >= 0i64 { ua << sh.to_u64() } else { ua >> (-sh).to_u64() }
+            } else {
+                if sh >= 0i64 { ua >> sh.to_u64() } else { ua << (-sh).to_u64() }
+            }
+            if r > 281_474_976_710_655u64 { return .Some(.Error { e: .Num }) }
+            .Some(calc_value.val_num(r.to_f64()))
+        }
+        "DELTA" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let a = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let b = if args.len == 2u64 { match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            .Some(calc_value.val_num(if a == b { 1.0 } else { 0.0 }))
+        }
+        "GESTEP" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let a = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let b = if args.len == 2u64 { match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0.0 }
+            .Some(calc_value.val_num(if a >= b { 1.0 } else { 0.0 }))
+        }
+        "ERF" | "ERF.PRECISE" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let lo = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if args.len == 2u64 {
+                let hi = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                return .Some(calc_value.val_num(erf_approx(hi) - erf_approx(lo)))
+            }
+            .Some(calc_value.val_num(erf_approx(lo)))
+        }
+        "ERFC" | "ERFC.PRECISE" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_num(1.0 - erf_approx(x)))
+        }
+        "COMPLEX" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let r = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let im = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_text(format_complex(r, im)))
+        }
+        "IMREAL" | "IMAGINARY" | "IMABS" | "IMCONJUGATE" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let (r, im) = match parse_complex(s) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+            .Some(match name {
+                "IMREAL" => calc_value.val_num(r)
+                "IMAGINARY" => calc_value.val_num(im)
+                "IMABS" => calc_value.val_num(calc_soft87.x87_sqrt(r * r + im * im))
+                _ => calc_value.val_text(format_complex(r, -im))
+            })
+        }
+        "IMSUM" | "IMPRODUCT" => {
+            let sr = if name == "IMSUM" { 0.0 } else { 1.0 }
+            let si = 0.0
+            for a in args {
+                let s = match to_text(a) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                let (r, im) = match parse_complex(s) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+                if name == "IMSUM" { sr = sr + r; si = si + im }
+                else { let nr = sr * r - si * im; si = sr * im + si * r; sr = nr }
+            }
+            .Some(calc_value.val_text(format_complex(sr, si)))
+        }
+        "CONVERT" => {
+            if args.len != 3u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let from_u = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let to_u = match to_text(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            // Temperature special cases
+            if (from_u == "C" || from_u == "F" || from_u == "K") && (to_u == "C" || to_u == "F" || to_u == "K") {
+                let k = match from_u { "C" => x + 273.15, "F" => (x - 32.0) * (5.0 / 9.0) + 273.15, _ => x }
+                let r = match to_u { "C" => k - 273.15, "F" => (k - 273.15) * (9.0 / 5.0) + 32.0, _ => k }
+                return .Some(calc_value.val_num(r))
+            }
+            let .Some((c1, si)) = convert_to_si(x, from_u) else { return .Some(.Error { e: .NA }) }
+            let .Some((c2, one_to)) = convert_to_si(1.0, to_u) else { return .Some(.Error { e: .NA }) }
+            if c1 != c2 { return .Some(.Error { e: .NA }) }
+            .Some(calc_value.val_num(si / one_to))
+        }
+        _ => .None
+    }
+}

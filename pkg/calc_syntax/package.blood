@@ -1,0 +1,9 @@
+/// `calc_syntax`: Lossless Excel formula lexer, arena-indexed Pratt parser,
+/// syntax highlighter, call-tip locator, and completion token scanner.
+/// Pure Blood (`caps: []`, zero unsafe, WASM32-clean).
+Package {
+    name: "calc_syntax"
+    src: "."
+    caps: []
+    deps: [Dep { name: "calc_value" }]
+}

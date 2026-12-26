@@ -1,0 +1,10 @@
+/// `calc_soft87`: Pure-Blood bit-exact IEEE-754 80-bit extended x87 emulator
+/// (Exact, AMD-23-1, and Intel vendor models for F2XM1, FYL2X, FPATAN, FPTAN),
+/// Excel's x87 chains (EXP, LN, LOG10, ASIN, ACOS, ATAN, TAN, POW, GEOMEAN),
+/// and 15-digit rounding / decimal scaling. Zero FFI, zero unsafe, WASM32-clean.
+Package {
+    name: "calc_soft87"
+    src: "."
+    caps: []
+    deps: [Dep { name: "calc_value" }]
+}

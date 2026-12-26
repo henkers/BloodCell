@@ -1,0 +1,181 @@
+namespace calc_value
+
+// ASCII upper/lower fast paths plus Unicode simple case folding for Excel string comparison.
+// Excel compares text case-insensitively (`="abc"="ABC"` is TRUE) and ignores culture-neutral
+// ASCII casing in function names, defined names, and sheet names.
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let has_lower = false
+    for ch in b {
+        if ch >= 97u8 && ch <= 122u8 { has_lower = true; break }
+    }
+    if !has_lower { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for ch in b {
+        out.push_byte(ascii_upper_byte(ch))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let has_upper = false
+    for ch in b {
+        if ch >= 65u8 && ch <= 90u8 { has_upper = true; break }
+    }
+    if !has_upper { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for ch in b {
+        out.push_byte(ascii_lower_byte(ch))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len { return false }
+    let i: u64 = 0u64
+    while i < ab.len {
+        if ascii_upper_byte(ab[i]) != ascii_upper_byte(bb[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Latin-1 + Greek/Cyrillic common simple fold, extending ASCII fast-path.
+/// Full Unicode table can be plugged into `simple_fold_cp` without changing callers.
+pub fn simple_fold_cp(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { return cp + 32u32 }
+    if cp >= 0xC0u32 && cp <= 0xD6u32 { return cp + 32u32 }
+    if cp >= 0xD8u32 && cp <= 0xDEu32 { return cp + 32u32 }
+    if cp >= 0x0391u32 && cp <= 0x03A1u32 { return cp + 32u32 }
+    if cp >= 0x03A3u32 && cp <= 0x03ABu32 { return cp + 32u32 }
+    if cp == 0x03C2u32 { return 0x03C3u32 }
+    if cp >= 0x0410u32 && cp <= 0x042Fu32 { return cp + 32u32 }
+    if cp == 0x1E9Eu32 { return 0x00DFu32 }
+    cp
+}
+
+pub fn excel_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let all_ascii = true
+    for ch in ab { if ch >= 128u8 { all_ascii = false; break } }
+    if all_ascii {
+        for ch in bb { if ch >= 128u8 { all_ascii = false; break } }
+    }
+    if all_ascii { return ascii_eq_ci(a, b) }
+    let ai: u64 = 0u64
+    let bi: u64 = 0u64
+    while ai < ab.len && bi < bb.len {
+        let da = std.text.decode_char(a, ai)
+        let db = std.text.decode_char(b, bi)
+        if simple_fold_cp(da.c) != simple_fold_cp(db.c) { return false }
+        ai += da.len
+        bi += db.len
+    }
+    ai == ab.len && bi == bb.len
+}
+
+pub fn excel_cmp_ci(a: str, b: str) -> Ordering {
+    let ai: u64 = 0u64
+    let bi: u64 = 0u64
+    let ab: [u8] = a
+    let bb: [u8] = b
+    while ai < ab.len && bi < bb.len {
+        let da = std.text.decode_char(a, ai)
+        let db = std.text.decode_char(b, bi)
+        let fa = simple_fold_cp(da.c)
+        let fb = simple_fold_cp(db.c)
+        if fa < fb { return .Less }
+        if fa > fb { return .Greater }
+        ai += da.len
+        bi += db.len
+    }
+    if ai < ab.len { return .Greater }
+    if bi < bb.len { return .Less }
+    .Equal
+}
+
+/// Computes the UTF-16 code-unit length of a UTF-8 string (Excel's LEN/MID/LEFT/RIGHT measure UTF-16 units).
+pub fn utf16_len(s: str) -> u64 {
+    let b: [u8] = s
+    let units: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let ch = b[i]
+        if ch < 0x80u8 {
+            units += 1u64
+            i += 1u64
+        } else if ch < 0xE0u8 {
+            units += 1u64
+            i += 2u64
+        } else if ch < 0xF0u8 {
+            units += 1u64
+            i += 3u64
+        } else {
+            units += 2u64
+            i += 4u64
+        }
+    }
+    units
+}
+
+/// Truncates a UTF-8 string to at most `max_units` UTF-16 code units without splitting a UTF-8 char.
+pub fn truncate_utf16(s: str, max_units: u64) -> str {
+    let b: [u8] = s
+    let units: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let ch = b[i]
+        let (step_b, step_u) = if ch < 0x80u8 { (1u64, 1u64) }
+            else if ch < 0xE0u8 { (2u64, 1u64) }
+            else if ch < 0xF0u8 { (3u64, 1u64) }
+            else { (4u64, 2u64) }
+        if units + step_u > max_units || i + step_b > b.len { break }
+        units += step_u
+        i += step_b
+    }
+    if i == b.len { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(i)
+    out.push_bytes(b[0u64..i])
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Excel's text-sort order helper: trims nothing, folds case, keeps canonical codepoint order.
+pub fn excel_normalize_key(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let d = std.text.decode_char(s, i)
+        let f = simple_fold_cp(d.c)
+        if f < 0x80u32 {
+            out.push_byte(f.to_u8())
+        } else if f < 0x800u32 {
+            out.push_byte((0xC0u32 | (f >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (f & 0x3Fu32)).to_u8())
+        } else if f < 0x10000u32 {
+            out.push_byte((0xE0u32 | (f >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((f >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (f & 0x3Fu32)).to_u8())
+        } else {
+            out.push_byte((0xF0u32 | (f >> 18u32)).to_u8())
+            out.push_byte((0x80u32 | ((f >> 12u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | ((f >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (f & 0x3Fu32)).to_u8())
+        }
+        i += d.len
+    }
+    (try out.to_str()).ok() ?? ""
+}

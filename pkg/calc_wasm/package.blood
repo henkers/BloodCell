@@ -1,0 +1,18 @@
+/// `calc_wasm`: Pure-Blood WebAssembly core probe over `calc_value`, `calc_soft87`,
+/// `calc_syntax`, `calc_func`, `calc_fml`, and `calc_engine` (`caps: []`, zero unsafe, zero FFI).
+Package {
+    name: "calc_wasm"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_soft87" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_func" }
+        Dep { name: "calc_fml" }
+        Dep { name: "calc_engine" }
+    ]
+    ffi: Ffi {
+        symbols: ["bc_eval_utf8"]
+    }
+}

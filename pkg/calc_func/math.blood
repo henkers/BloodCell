@@ -1,0 +1,692 @@
+namespace calc_func
+
+// Math & Trig functions wired to `calc_soft87` (AMD/Intel reproducible x87 microcode models,
+// double-rounded binary64 arithmetic, and PR-4A overflow/range guards).
+
+pub fn round_half_away(x: f64, digits: i64) -> Result<f64, calc_value.ExcelError> {
+    if !x.is_finite() { return .Err(.Num) }
+    if digits == 0i64 {
+        let r = if x >= 0.0 { (x + 0.5).floor() } else { -((-x + 0.5).floor()) }
+        return calc_value.checked_number(r)
+    }
+    if digits > 308i64 { return .Ok(calc_value.normalize_zero(x)) }
+    if digits < -308i64 { return .Ok(0.0) }
+    let scale = std.f64.pow(10.0, digits.to_f64())
+    if !scale.is_finite() || scale == 0.0 {
+        return if digits > 0i64 { .Ok(calc_value.normalize_zero(x)) } else { .Ok(0.0) }
+    }
+    let scaled = x * scale
+    if !scaled.is_finite() { return .Ok(calc_value.normalize_zero(x)) }
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).floor() } else { -((-scaled + 0.5).floor()) }
+    calc_value.checked_number(rounded / scale)
+}
+
+pub fn round_toward_zero(x: f64, digits: i64) -> Result<f64, calc_value.ExcelError> {
+    if !x.is_finite() { return .Err(.Num) }
+    if digits == 0i64 { return calc_value.checked_number(x.trunc()) }
+    if digits > 308i64 { return .Ok(calc_value.normalize_zero(x)) }
+    if digits < -308i64 { return .Ok(0.0) }
+    let scale = std.f64.pow(10.0, digits.to_f64())
+    if !scale.is_finite() || scale == 0.0 {
+        return if digits > 0i64 { .Ok(calc_value.normalize_zero(x)) } else { .Ok(0.0) }
+    }
+    calc_value.checked_number((x * scale).trunc() / scale)
+}
+
+pub fn round_away_zero(x: f64, digits: i64) -> Result<f64, calc_value.ExcelError> {
+    if !x.is_finite() { return .Err(.Num) }
+    if x == 0.0 { return .Ok(0.0) }
+    if digits == 0i64 {
+        let r = if x > 0.0 { x.ceil() } else { x.floor() }
+        return calc_value.checked_number(r)
+    }
+    if digits > 308i64 { return .Ok(calc_value.normalize_zero(x)) }
+    if digits < -308i64 { return .Ok(0.0) }
+    let scale = std.f64.pow(10.0, digits.to_f64())
+    if !scale.is_finite() || scale == 0.0 {
+        return if digits > 0i64 { .Ok(calc_value.normalize_zero(x)) } else { .Ok(0.0) }
+    }
+    let scaled = x * scale
+    if !scaled.is_finite() { return .Ok(calc_value.normalize_zero(x)) }
+    let r = if scaled > 0.0 { scaled.ceil() } else { scaled.floor() }
+    calc_value.checked_number(r / scale)
+}
+
+fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0u64 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+fn fact_f64(n: i64) -> Result<f64, calc_value.ExcelError> {
+    if n < 0i64 || n > 170i64 { return .Err(.Num) }
+    let acc = 1.0
+    for i in 2i64..(n + 1i64) {
+        acc = acc * i.to_f64()
+    }
+    calc_value.checked_number(acc)
+}
+
+fn combin_f64(n: i64, k: i64) -> Result<f64, calc_value.ExcelError> {
+    if n < 0i64 || k < 0i64 || k > n { return .Err(.Num) }
+    let kk = if k > n - k { n - k } else { k }
+    let acc = 1.0
+    for i in 1i64..(kk + 1i64) {
+        acc = acc * (n - kk + i).to_f64() / i.to_f64()
+    }
+    calc_value.checked_number((acc + 0.5).floor())
+}
+
+fn roman_value(ch: u8) -> Option<i64> {
+    match ch {
+        73u8 | 105u8 => .Some(1i64)
+        86u8 | 118u8 => .Some(5i64)
+        88u8 | 120u8 => .Some(10i64)
+        76u8 | 108u8 => .Some(50i64)
+        67u8 | 99u8 => .Some(100i64)
+        68u8 | 100u8 => .Some(500i64)
+        77u8 | 109u8 => .Some(1000i64)
+        _ => .None
+    }
+}
+
+fn int_to_roman(num: i64) -> Result<str, calc_value.ExcelError> {
+    if num < 0i64 || num > 3999i64 { return .Err(.Value) }
+    if num == 0i64 { return .Ok("") }
+    let vals: [i64] = [1000i64, 900i64, 500i64, 400i64, 100i64, 90i64, 50i64, 40i64, 10i64, 9i64, 5i64, 4i64, 1i64]
+    let syms: [str] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    let rem = num
+    let out = ""
+    for i in 0u64..13u64 {
+        while rem >= vals[i] {
+            out.push(syms[i])
+            rem -= vals[i]
+        }
+    }
+    .Ok(out)
+}
+
+fn int_to_base(num: u64, radix: u64, min_len: u64) -> Result<str, calc_value.ExcelError> {
+    if radix < 2u64 || radix > 36u64 || min_len > 255u64 { return .Err(.Num) }
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let db: [u8] = digits
+    let rev: Vec<u8> = []
+    if num == 0u64 {
+        rev.push(48u8)
+    } else {
+        let n = num
+        while n > 0u64 {
+            rev.push(db[(n % radix)])
+            n = n / radix
+        }
+    }
+    while rev.len() < min_len { rev.push(48u8) }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    .Ok((try out.to_str()).ok() ?? "0")
+}
+
+fn base_to_int(s: str, radix: u64) -> Result<f64, calc_value.ExcelError> {
+    if radix < 2u64 || radix > 36u64 { return .Err(.Num) }
+    let trimmed = s.trim()
+    let b: [u8] = trimmed
+    if b.len == 0u64 || b.len > 255u64 { return .Err(.Num) }
+    let acc = 0.0
+    for ch in b {
+        let d: i64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_i64() }
+            else if ch >= 65u8 && ch <= 90u8 { (ch - 55u8).to_i64() }
+            else if ch >= 97u8 && ch <= 122u8 { (ch - 87u8).to_i64() }
+            else { -1i64 }
+        if d < 0i64 || d.to_u64() >= radix { return .Err(.Num) }
+        acc = acc * radix.to_f64() + d.to_f64()
+    }
+    calc_value.checked_number(acc)
+}
+
+fn matrix_det(a: [f64], n: u32) -> Result<f64, calc_value.ExcelError> {
+    let nu = n.to_u64()
+    let m: Vec<f64> = Vec.with_capacity<f64>(nu * nu)
+    for x in a { m.push(x) }
+    let sign: f64 = 1.0
+    for col in 0u64..nu {
+        let pivot = col
+        let best = m[col * nu + col].abs()
+        for r in (col + 1u64)..nu {
+            let mag = m[r * nu + col].abs()
+            if mag > best { best = mag; pivot = r }
+        }
+        if best == 0.0 { return .Ok(0.0) }
+        if pivot != col {
+            sign = -sign
+            for c in col..nu {
+                let tmp = m[col * nu + c]
+                m[col * nu + c] = m[pivot * nu + c]
+                m[pivot * nu + c] = tmp
+            }
+        }
+        let piv = m[col * nu + col]
+        for r in (col + 1u64)..nu {
+            let factor = m[r * nu + col] / piv
+            for c in (col + 1u64)..nu {
+                m[r * nu + c] = m[r * nu + c] - factor * m[col * nu + c]
+            }
+        }
+    }
+    let det = sign
+    for i in 0u64..nu { det = det * m[i * nu + i] }
+    calc_value.checked_number(det)
+}
+
+fn matrix_inv(a: [f64], n: u32) -> Result<Vec<f64>, calc_value.ExcelError> {
+    let nu = n.to_u64()
+    let aug: Vec<f64> = Vec.with_capacity<f64>(nu * nu * 2u64)
+    for r in 0u64..nu {
+        for c in 0u64..nu { aug.push(a[r * nu + c]) }
+        for c in 0u64..nu { aug.push(if r == c { 1.0 } else { 0.0 }) }
+    }
+    let w = nu * 2u64
+    for col in 0u64..nu {
+        let pivot = col
+        let best = aug[col * w + col].abs()
+        for r in (col + 1u64)..nu {
+            let mag = aug[r * w + col].abs()
+            if mag > best { best = mag; pivot = r }
+        }
+        if best < 1.0e-15 { return .Err(.Num) }
+        if pivot != col {
+            for c in 0u64..w {
+                let tmp = aug[col * w + c]
+                aug[col * w + c] = aug[pivot * w + c]
+                aug[pivot * w + c] = tmp
+            }
+        }
+        let piv = aug[col * w + col]
+        for c in 0u64..w { aug[col * w + c] = aug[col * w + c] / piv }
+        for r in 0u64..nu {
+            if r == col { continue }
+            let factor = aug[r * w + col]
+            for c in 0u64..w {
+                aug[r * w + c] = aug[r * w + c] - factor * aug[col * w + c]
+            }
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(nu * nu)
+    for r in 0u64..nu {
+        for c in 0u64..nu {
+            let v = aug[r * w + nu + c]
+            if !v.is_finite() { return .Err(.Num) }
+            out.push(calc_value.normalize_zero(v))
+        }
+    }
+    .Ok(out)
+}
+
+fn read_matrix_f64(v: calc_value.CellValue) -> Result<(u32, u32, Vec<f64>), calc_value.ExcelError> {
+    match v {
+        .Array { arr } => {
+            let out: Vec<f64> = Vec.with_capacity<f64>(arr.cells.len())
+            for c in arr.cells {
+                match c {
+                    .Number { v: x } => out.push(x)
+                    .Error { e } => return .Err(e)
+                    _ => return .Err(.Value)
+                }
+            }
+            .Ok((arr.rows, arr.cols, out))
+        }
+        .Number { v: x } => {
+            let out: Vec<f64> = [x]
+            .Ok((1u32, 1u32, out))
+        }
+        .Error { e } => .Err(e)
+        _ => .Err(.Value)
+    }
+}
+
+pub fn eval_math(name: str, args: [calc_value.CellValue], mut env: FuncEnv) -> Option<calc_value.CellValue> {
+    let m = env.mode
+    match name {
+        "SUM" => {
+            let xs = collect_numbers(args, false).ok() ?? {
+                return .Some(first_err_in_nums(args))
+            }
+            let acc = 0.0
+            for x in xs { acc = calc_soft87.x87_add(acc, x) }
+            .Some(calc_value.val_num(acc))
+        }
+        "SUMSQ" => {
+            match collect_numbers(args, false) {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => {
+                    let acc = 0.0
+                    for x in xs { acc = acc + x * x }
+                    .Some(calc_value.val_num(acc))
+                }
+            }
+        }
+        "PRODUCT" => {
+            match collect_numbers(args, false) {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => {
+                    if xs.len() == 0u64 { return .Some(calc_value.val_num(0.0)) }
+                    let acc = 1.0
+                    for x in xs { acc = acc * x }
+                    .Some(calc_value.val_num(acc))
+                }
+            }
+        }
+        "SUMPRODUCT" => {
+            if args.len == 0u64 { return .Some(.Error { e: .Value }) }
+            let (rows, cols) = matrix_dims(args[0u64])
+            for a in args {
+                let (r2, c2) = matrix_dims(a)
+                if r2 != rows || c2 != cols { return .Some(.Error { e: .Value }) }
+            }
+            let total = 0.0
+            for r in 0u32..rows {
+                for c in 0u32..cols {
+                    let prod = 1.0
+                    for a in args {
+                        let cv = matrix_get(a, r, c)
+                        match cv {
+                            .Error { e } => return .Some(.Error { e })
+                            .Number { v } => prod = calc_soft87.x87_mul(prod, v)
+                            _ => prod = 0.0
+                        }
+                    }
+                    total = calc_soft87.x87_add(total, prod)
+                }
+            }
+            .Some(calc_value.val_num(total))
+        }
+        "ABS" => eval_unary_math(name, args, m)
+        "SIGN" => eval_unary_math(name, args, m)
+        "INT" => eval_unary_math(name, args, m)
+        "TRUNC" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let d = if args.len == 2u64 { match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            .Some(match round_toward_zero(x, d) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "ROUND" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let d = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match round_half_away(x, d) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "ROUNDDOWN" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let d = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match round_toward_zero(x, d) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "ROUNDUP" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let d = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match round_away_zero(x, d) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "MROUND" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let mult = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if mult == 0.0 { return .Some(calc_value.val_num(0.0)) }
+            if (x > 0.0 && mult < 0.0) || (x < 0.0 && mult > 0.0) { return .Some(.Error { e: .Num }) }
+            let q = x / mult
+            let r = if q >= 0.0 { (q + 0.5).floor() } else { -((-q + 0.5).floor()) }
+            .Some(calc_value.val_num(r * mult))
+        }
+        "CEILING" | "CEILING.MATH" | "CEILING.PRECISE" => {
+            if args.len < 1u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let sig = if args.len >= 2u64 && !(args[1u64] is .Missing) {
+                match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            } else { 1.0 }
+            if sig == 0.0 || x == 0.0 { return .Some(calc_value.val_num(0.0)) }
+            if name == "CEILING" && x > 0.0 && sig < 0.0 { return .Some(.Error { e: .Num }) }
+            let s = sig.abs()
+            let r = if name == "CEILING.MATH" && args.len >= 3u64 {
+                let md = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                if x < 0.0 && md != 0.0 { (x / s).floor() * s } else { (x / s).ceil() * s }
+            } else {
+                (x / s).ceil() * s
+            }
+            .Some(calc_value.val_num(r))
+        }
+        "FLOOR" | "FLOOR.MATH" | "FLOOR.PRECISE" => {
+            if args.len < 1u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let sig = if args.len >= 2u64 && !(args[1u64] is .Missing) {
+                match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            } else { 1.0 }
+            if x == 0.0 { return .Some(calc_value.val_num(0.0)) }
+            if sig == 0.0 { return .Some(.Error { e: .Div0 }) }
+            if name == "FLOOR" && x > 0.0 && sig < 0.0 { return .Some(.Error { e: .Num }) }
+            let s = sig.abs()
+            let r = if name == "FLOOR.MATH" && args.len >= 3u64 {
+                let md = match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                if x < 0.0 && md != 0.0 { (x / s).ceil() * s } else { (x / s).floor() * s }
+            } else {
+                (x / s).floor() * s
+            }
+            .Some(calc_value.val_num(r))
+        }
+        "MOD" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let n = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let d = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if d == 0.0 { return .Some(.Error { e: .Div0 }) }
+            .Some(calc_value.val_num(n - d * (n / d).floor()))
+        }
+        "QUOTIENT" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let n = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let d = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if d == 0.0 { return .Some(.Error { e: .Div0 }) }
+            .Some(calc_value.val_num((n / d).trunc()))
+        }
+        "SQRT" | "SQRTPI" | "EXP" | "LN" | "LOG10" | "SIN" | "COS" | "TAN" | "COT" | "SEC" | "CSC" |
+        "ASIN" | "ACOS" | "ATAN" | "ACOT" | "SINH" | "COSH" | "TANH" | "COTH" | "SECH" | "CSCH" |
+        "ASINH" | "ACOSH" | "ATANH" | "ACOTH" | "DEGREES" | "RADIANS" | "FACT" | "FACTDOUBLE" |
+        "EVEN" | "ODD" => eval_unary_math(name, args, m)
+        "PI" => .Some(calc_value.val_num(std.f64.PI))
+        "POWER" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let y = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if x == 0.0 && y < 0.0 { return .Some(.Error { e: .Div0 }) }
+            if x == 0.0 && y == 0.0 { return .Some(.Error { e: .Num }) }
+            .Some(calc_value.val_num(calc_soft87.excel_pow(x, y, m)))
+        }
+        "LOG" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if x <= 0.0 { return .Some(.Error { e: .Num }) }
+            if args.len == 1u64 { return .Some(calc_value.val_num(calc_soft87.excel_log10(x, m))) }
+            let b = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if b <= 0.0 { return .Some(.Error { e: .Num }) }
+            if b == 1.0 { return .Some(.Error { e: .Div0 }) }
+            .Some(calc_value.val_num(calc_soft87.x87_div(calc_soft87.excel_log(x, m), calc_soft87.excel_log(b, m))))
+        }
+        "ATAN2" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let y = match to_num(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if x == 0.0 && y == 0.0 { return .Some(.Error { e: .Div0 }) }
+            .Some(calc_value.val_num(calc_soft87.excel_atan2(y, x, m)))
+        }
+        "COMBIN" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let n = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let k = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match combin_f64(n, k) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "COMBINA" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let n = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let k = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if n < 0i64 || k < 0i64 { return .Some(.Error { e: .Num }) }
+            if n == 0i64 && k == 0i64 { return .Some(calc_value.val_num(1.0)) }
+            if n == 0i64 { return .Some(.Error { e: .Num }) }
+            .Some(match combin_f64(n + k - 1i64, k) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "PERMUT" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let n = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let k = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if n < 0i64 || k < 0i64 || k > n { return .Some(.Error { e: .Num }) }
+            let acc = 1.0
+            for i in 0i64..k { acc = acc * (n - i).to_f64() }
+            .Some(calc_value.val_num(acc))
+        }
+        "PERMUTATIONA" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let n = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let k = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if n < 0i64 || k < 0i64 { return .Some(.Error { e: .Num }) }
+            .Some(calc_value.val_num(calc_soft87.excel_pow(n.to_f64(), k.to_f64(), m)))
+        }
+        "GCD" => {
+            match collect_numbers(args, false) {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => {
+                    let g: u64 = 0u64
+                    for x in xs {
+                        if x < 0.0 || x > 9.0e15 { return .Some(.Error { e: .Num }) }
+                        g = gcd_u64(g, x.trunc().to_u64())
+                    }
+                    .Some(calc_value.val_num(g.to_f64()))
+                }
+            }
+        }
+        "LCM" => {
+            match collect_numbers(args, false) {
+                .Err(e) => .Some(.Error { e })
+                .Ok(xs) => {
+                    let l: u64 = 1u64
+                    for x in xs {
+                        if x < 0.0 || x > 9.0e15 { return .Some(.Error { e: .Num }) }
+                        let v = x.trunc().to_u64()
+                        if v == 0u64 { return .Some(calc_value.val_num(0.0)) }
+                        let g = gcd_u64(l, v)
+                        l = (l / g) * v
+                    }
+                    .Some(calc_value.val_num(l.to_f64()))
+                }
+            }
+        }
+        "ROMAN" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let n = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(match int_to_roman(n) { .Ok(s) => calc_value.val_text(s), .Err(e) => .Error { e } })
+        }
+        "ARABIC" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let trimmed = s.trim()
+            if trimmed.is_empty() { return .Some(calc_value.val_num(0.0)) }
+            let b: [u8] = trimmed
+            let neg = false
+            let i: u64 = 0u64
+            if b[0u64] == 45u8 { neg = true; i = 1u64 }
+            let total: i64 = 0i64
+            let prev: i64 = 0i64
+            let j = b.len
+            while j > i {
+                j -= 1u64
+                let .Some(v) = roman_value(b[j]) else { return .Some(.Error { e: .Value }) }
+                if v < prev { total -= v } else { total += v; prev = v }
+            }
+            .Some(calc_value.val_num(if neg { -total.to_f64() } else { total.to_f64() }))
+        }
+        "BASE" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let n = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let r = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let ml = if args.len == 3u64 { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            if n < 0i64 || r < 2i64 || r > 36i64 || ml < 0i64 { return .Some(.Error { e: .Num }) }
+            .Some(match int_to_base(n.to_u64(), r.to_u64(), ml.to_u64()) { .Ok(s) => calc_value.val_text(s), .Err(e) => .Error { e } })
+        }
+        "DECIMAL" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let r = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if r < 2i64 || r > 36i64 { return .Some(.Error { e: .Num }) }
+            .Some(match base_to_int(s, r.to_u64()) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "RAND" => .Some(calc_value.val_num(env.next_rand()))
+        "RANDBETWEEN" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let lo = match to_num(args[0u64]) { .Ok(v) => v.ceil(), .Err(e) => return .Some(.Error { e }) }
+            let hi = match to_num(args[1u64]) { .Ok(v) => v.floor(), .Err(e) => return .Some(.Error { e }) }
+            if lo > hi { return .Some(.Error { e: .Num }) }
+            let u = env.next_rand()
+            .Some(calc_value.val_num(lo + (u * (hi - lo + 1.0)).floor()))
+        }
+        "SEQUENCE" => {
+            if args.len < 1u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
+            let rows = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let cols = if args.len >= 2u64 && !(args[1u64] is .Missing) {
+                match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            } else { 1i64 }
+            let start = if args.len >= 3u64 && !(args[2u64] is .Missing) {
+                match to_num(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            } else { 1.0 }
+            let step = if args.len >= 4u64 && !(args[3u64] is .Missing) {
+                match to_num(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            } else { 1.0 }
+            if rows <= 0i64 || cols <= 0i64 { return .Some(.Error { e: .Calc }) }
+            // Review C-20 guard: check in u64 before allocating
+            let total = match checked_array_cells(rows.to_u64(), cols.to_u64()) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(total)
+            for idx in 0u64..total {
+                cells.push(calc_value.val_num(start + idx.to_f64() * step))
+            }
+            .Some(make_array(rows.to_u32(), cols.to_u32(), move cells))
+        }
+        "TRANSPOSE" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let (r, c) = matrix_dims(args[0u64])
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(r.to_u64() * c.to_u64())
+            for col in 0u32..c {
+                for row in 0u32..r {
+                    cells.push(matrix_get(args[0u64], row, col))
+                }
+            }
+            .Some(make_array(c, r, move cells))
+        }
+        "MMULT" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let (r1, c1, m1) = match read_matrix_f64(args[0u64]) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+            let (r2, c2, m2) = match read_matrix_f64(args[1u64]) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+            if c1 != r2 { return .Some(.Error { e: .Value }) }
+            if checked_array_cells(r1.to_u64(), c2.to_u64()) is .Err(e) { return .Some(.Error { e }) }
+            let out: Vec<f64> = Vec.with_capacity<f64>(r1.to_u64() * c2.to_u64())
+            for i in 0u32..r1 {
+                for j in 0u32..c2 {
+                    let s = 0.0
+                    for k in 0u32..c1 {
+                        s = s + m1[i.to_u64() * c1.to_u64() + k.to_u64()] * m2[k.to_u64() * c2.to_u64() + j.to_u64()]
+                    }
+                    out.push(s)
+                }
+            }
+            .Some(make_f64_array(r1, c2, out.view_of()))
+        }
+        "MDETERM" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let (r, c, m1) = match read_matrix_f64(args[0u64]) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+            if r != c { return .Some(.Error { e: .Value }) }
+            .Some(match matrix_det(m1.view_of(), r) { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+        }
+        "MINVERSE" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let (r, c, m1) = match read_matrix_f64(args[0u64]) { .Ok(t) => t, .Err(e) => return .Some(.Error { e }) }
+            if r != c { return .Some(.Error { e: .Value }) }
+            .Some(match matrix_inv(m1.view_of(), r) { .Ok(v) => make_f64_array(r, c, v.view_of()), .Err(e) => .Error { e } })
+        }
+        "SUMIF" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let range = flatten_values(args[0u64])
+            let crit = first_scalar(args[1u64])
+            let sum_range = if args.len == 3u64 { flatten_values(args[2u64]) } else { range.clone() }
+            let n = if range.len() < sum_range.len() { range.len() } else { sum_range.len() }
+            let acc = 0.0
+            for i in 0u64..n {
+                if criteria_matches(range[i], crit) {
+                    if sum_range[i] is .Number { v } { acc = calc_soft87.x87_add(acc, v) }
+                }
+            }
+            .Some(calc_value.val_num(acc))
+        }
+        "SUMIFS" => {
+            if args.len < 3u64 || (args.len % 2u64) == 0u64 { return .Some(.Error { e: .Value }) }
+            let sum_range = flatten_values(args[0u64])
+            let n = sum_range.len()
+            let pairs = (args.len - 1u64) / 2u64
+            let acc = 0.0
+            for i in 0u64..n {
+                let ok = true
+                for p in 0u64..pairs {
+                    let cr = flatten_values(args[1u64 + p * 2u64])
+                    let cv = first_scalar(args[2u64 + p * 2u64])
+                    if i >= cr.len() || !criteria_matches(cr[i], cv) { ok = false; break }
+                }
+                if ok {
+                    if sum_range[i] is .Number { v } { acc = calc_soft87.x87_add(acc, v) }
+                }
+            }
+            .Some(calc_value.val_num(acc))
+        }
+        _ => .None
+    }
+}
+
+fn eval_unary_math(name: str, args: [calc_value.CellValue], m: calc_value.NumericMode) -> Option<calc_value.CellValue> {
+    if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+    let x = match to_num(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+    let r: Result<f64, calc_value.ExcelError> = match name {
+        "ABS" => .Ok(x.abs())
+        "SIGN" => .Ok(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 })
+        "INT" => .Ok(x.floor())
+        "SQRT" => if x < 0.0 { .Err(.Num) } else { .Ok(calc_soft87.x87_sqrt(x)) }
+        "SQRTPI" => if x < 0.0 { .Err(.Num) } else { .Ok(calc_soft87.x87_sqrt(x * std.f64.PI)) }
+        "EXP" => .Ok(calc_soft87.excel_exp(x, m))
+        "LN" => if x <= 0.0 { .Err(.Num) } else { .Ok(calc_soft87.excel_log(x, m)) }
+        "LOG10" => if x <= 0.0 { .Err(.Num) } else { .Ok(calc_soft87.excel_log10(x, m)) }
+        "SIN" => .Ok(calc_soft87.excel_sin(x, m))
+        "COS" => .Ok(calc_soft87.excel_cos(x, m))
+        "TAN" => .Ok(calc_soft87.excel_tan(x, m))
+        "COT" => if x == 0.0 { .Err(.Div0) } else { .Ok(1.0 / calc_soft87.excel_tan(x, m)) }
+        "SEC" => .Ok(1.0 / calc_soft87.excel_cos(x, m))
+        "CSC" => if x == 0.0 { .Err(.Div0) } else { .Ok(1.0 / calc_soft87.excel_sin(x, m)) }
+        "ASIN" => if x < -1.0 || x > 1.0 { .Err(.Num) } else { .Ok(calc_soft87.excel_asin(x, m)) }
+        "ACOS" => if x < -1.0 || x > 1.0 { .Err(.Num) } else { .Ok(calc_soft87.excel_acos(x, m)) }
+        "ATAN" => .Ok(calc_soft87.excel_atan(x, m))
+        "ACOT" => .Ok(std.f64.HALF_PI - calc_soft87.excel_atan(x, m))
+        "SINH" => .Ok(std.f64.sinh(x))
+        "COSH" => .Ok(std.f64.cosh(x))
+        "TANH" => .Ok(std.f64.tanh(x))
+        "COTH" => if x == 0.0 { .Err(.Div0) } else { .Ok(std.f64.cosh(x) / std.f64.sinh(x)) }
+        "SECH" => .Ok(1.0 / std.f64.cosh(x))
+        "CSCH" => if x == 0.0 { .Err(.Div0) } else { .Ok(1.0 / std.f64.sinh(x)) }
+        "ASINH" => .Ok(calc_soft87.excel_log(x + calc_soft87.x87_sqrt(x * x + 1.0), m))
+        "ACOSH" => if x < 1.0 { .Err(.Num) } else { .Ok(calc_soft87.excel_log(x + calc_soft87.x87_sqrt(x * x - 1.0), m)) }
+        "ATANH" => if x <= -1.0 || x >= 1.0 { .Err(.Num) } else { .Ok(0.5 * calc_soft87.excel_log((1.0 + x) / (1.0 - x), m)) }
+        "ACOTH" => calc_soft87.excel_acoth(x, m)
+        "DEGREES" => .Ok(x * (180.0 / std.f64.PI))
+        "RADIANS" => .Ok(x * (std.f64.PI / 180.0))
+        "FACT" => fact_f64(x.trunc().to_i64())
+        "FACTDOUBLE" => {
+            let n = x.trunc().to_i64()
+            if n < -1i64 { .Err(.Num) }
+            else if n <= 1i64 { .Ok(1.0) }
+            else {
+                let acc = 1.0
+                let k = n
+                while k > 1i64 { acc = acc * k.to_f64(); k -= 2i64 }
+                calc_value.checked_number(acc)
+            }
+        }
+        "EVEN" => if x == 0.0 { .Ok(0.0) } else if x > 0.0 { .Ok((x / 2.0).ceil() * 2.0) } else { .Ok((x / 2.0).floor() * 2.0) }
+        "ODD" => if x == 0.0 { .Ok(1.0) } else if x > 0.0 { .Ok(((x - 1.0) / 2.0).ceil() * 2.0 + 1.0) } else { .Ok(((x + 1.0) / 2.0).floor() * 2.0 - 1.0) }
+        _ => .Err(.Name)
+    }
+    .Some(match r { .Ok(v) => calc_value.val_num(v), .Err(e) => .Error { e } })
+}
+
+fn first_err_in_nums(args: [calc_value.CellValue]) -> calc_value.CellValue {
+    match collect_numbers(args, false) {
+        .Err(e) => .Error { e }
+        .Ok(_) => .Error { e: .Value }
+    }
+}

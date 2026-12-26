@@ -1,0 +1,53 @@
+namespace calc_syntax
+
+test "excel operator precedence and left-associative caret" {
+    // =2^3^2 parses as (2^3)^2
+    let a1 = parse_formula("=2^3^2")
+    assert a1.ok()
+    assert a1.nodes[a1.root.to_u64()].kind is .Binary { op: .Pow, .. }
+    // =-2^2 parses as (-2)^2 in Excel (unary tighter than ^)
+    let a2 = parse_formula("=-2^2")
+    assert a2.ok()
+    match a2.nodes[a2.root.to_u64()].kind {
+        .Binary { op: .Pow, lhs, .. } => {
+            assert a2.nodes[lhs.to_u64()].kind is .Unary { op: .Neg, .. }
+        }
+        _ => assert false
+    }
+}
+
+test "whole-col range, spill, implicit at, lambda invoke, and PR-4A depth guard" {
+    let a = parse_formula("=A:XFD")
+    assert a.ok()
+    match a.nodes[a.root.to_u64()].kind {
+        .Binary { op: .Range, lhs, rhs } => {
+            assert a.nodes[lhs.to_u64()].kind is .WholeCol { col: 1u32, .. }
+            assert a.nodes[rhs.to_u64()].kind is .WholeCol { col: 16384u32, .. }
+        }
+        _ => assert false
+    }
+    let b = parse_formula("=@A1#+SUM(_xlfn.XLOOKUP(B1, C1:C10, D1:D10))")
+    assert b.ok()
+    let c = parse_formula("=LAMBDA(x, x+1)(5)")
+    assert c.ok()
+    assert c.nodes[c.root.to_u64()].kind is .Invoke { .. }
+    // PR-4A: >64 nested InvokeExpr must produce a parse problem instead of overflowing stack
+    let deep = "LAMBDA(x,x)"
+    for _ in 0u32..70u32 { deep.push("(1)") }
+    let d = parse_formula(deep)
+    assert !d.ok()
+}
+
+test "highlight identifies functions, refs, numbers, text, errors" {
+    let spans = highlight("=SUM(A1, \"hi\", 42, #DIV/0!)")
+    assert spans.len() >= 10u64
+    let saw_fn = false
+    let saw_ref = false
+    let saw_err = false
+    for sp in spans {
+        if sp.role is .Function { saw_fn = true }
+        if sp.role is .Ref { saw_ref = true }
+        if sp.role is .Error { saw_err = true }
+    }
+    assert saw_fn && saw_ref && saw_err
+}

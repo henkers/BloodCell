@@ -1,0 +1,125 @@
+namespace calc_doc
+
+// Tests for `calc_doc`: XLSX write->read roundtrip, CSV roundtrip, MS-OVBA LZ77,
+// Review C-15 (`spinCount`), C-16 (`<xdr:row>`), FAT-cycle detection,
+// and real DnaCalc `.xlsx` / `.xlsb` / `.xls` fixture loads.
+
+test "xlsx roundtrip and formula" {
+    let doc = WorkbookDoc.new()
+    doc.sheets[0u64].name = "Budget"
+    doc.sheets[0u64].cells.push(CellDoc {
+        row: 1u32, col: 1u32,
+        value: calc_value.val_num(42.5),
+        formula: "",
+        num_fmt: "General",
+        style_idx: 0u32,
+        origin: .Entered,
+    })
+    doc.sheets[0u64].cells.push(CellDoc {
+        row: 1u32, col: 2u32,
+        value: calc_value.val_text("hello & <world>"),
+        formula: "",
+        num_fmt: "General",
+        style_idx: 0u32,
+        origin: .Entered,
+    })
+    doc.sheets[0u64].cells.push(CellDoc {
+        row: 2u32, col: 1u32,
+        value: calc_value.val_num(85.0),
+        formula: "=A1*2",
+        num_fmt: "General",
+        style_idx: 0u32,
+        origin: .Calculated,
+    })
+    let bytes = write_xlsx(doc).ok() ?? { assert false; return }
+    let loaded = read_xlsx(bytes.view_of(), calc_security.LoadBudgets.default()).ok() ?? { assert false; return }
+    assert loaded.sheets.len() == 1u64
+    assert loaded.sheets[0u64].name == "Budget"
+    assert loaded.sheets[0u64].cells.len() == 3u64
+    assert loaded.sheets[0u64].cells[2u64].formula == "=A1*2"
+    if loaded.sheets[0u64].cells[0u64].value is .Number { v } {
+        assert v == 42.5
+    } else {
+        assert false
+    }
+    if loaded.sheets[0u64].cells[1u64].value is .Text { s } {
+        assert s == "hello & <world>"
+    } else {
+        assert false
+    }
+}
+
+test "csv roundtrip rfc4180" {
+    let sh = SheetDoc.new("Data", 1u32)
+    sh.cells.push(CellDoc { row: 1u32, col: 1u32, value: calc_value.val_text("a,b"), formula: "", num_fmt: "General", style_idx: 0u32, origin: .Entered })
+    sh.cells.push(CellDoc { row: 1u32, col: 2u32, value: calc_value.val_num(12.25), formula: "", num_fmt: "General", style_idx: 0u32, origin: .Entered })
+    sh.cells.push(CellDoc { row: 2u32, col: 1u32, value: calc_value.val_text("x\"y"), formula: "", num_fmt: "General", style_idx: 0u32, origin: .Entered })
+    sh.cells.push(CellDoc { row: 2u32, col: 2u32, value: calc_value.val_bool(true), formula: "", num_fmt: "General", style_idx: 0u32, origin: .Entered })
+    let text = write_delimited(sh, 44u8)
+    let back_wb = read_delimited(text, 44u8)
+    let back = back_wb.sheets[0u64]
+    assert back.cells.len() == 4u64
+    if back.cells[0u64].value is .Text { s } { assert s == "a,b" } else { assert false }
+    if back.cells[1u64].value is .Number { v } { assert v == 12.25 } else { assert false }
+    if back.cells[2u64].value is .Text { s } { assert s == "x\"y" } else { assert false }
+    if back.cells[3u64].value is .Bool { b } { assert b } else { assert false }
+}
+
+test "security spin_count and drawing row guards" {
+    let budgets = calc_security.LoadBudgets.default()
+    let bad_enc = "<encryption><keyData/><keyEncryptors><keyEncryptor><p:encryptedKey spinCount=\"10000000\"/></keyEncryptor></keyEncryptors></encryption>"
+    let enc_b: [u8] = bad_enc
+    assert inspect_encryption_info(enc_b, budgets) is .Err(.EncryptedTooExpensive)
+
+    let ok_enc = "<encryption><keyEncryptors><keyEncryptor><encryptedKey spinCount=\"100000\"/></keyEncryptor></keyEncryptors></encryption>"
+    let ok_b: [u8] = ok_enc
+    assert inspect_encryption_info(ok_b, budgets) is .Ok(100000u64)
+
+    let bad_draw = "<wsDr><twoCellAnchor><from><col>0</col><row>2000000</row></from><to><col>2</col><row>2000005</row></to></twoCellAnchor></wsDr>"
+    let bd_b: [u8] = bad_draw
+    assert parse_drawing_anchors(bd_b, budgets) is .Err(.DrawingOutOfBounds)
+}
+
+test "ovba and fat cycle guards" {
+    // Signature 0x01 + uncompressed chunk header (length 4 => 3, compressed=0 => 0x0003) + "Test"
+    let ovba: [u8] = [0x01u8, 0x03u8, 0x00u8, 84u8, 101u8, 115u8, 116u8]
+    let dec = ovba_decompress(ovba, 1024u64).ok() ?? { assert false; return }
+    assert slice_bytes_str(dec.view_of(), 0u64, dec.len()) == "Test"
+
+    // Synthetic CFB with sector 1 pointing back to sector 1 in FAT -> must report CycleInFat.
+    let img: Vec<u8> = []
+    for _ in 0u64..1536u64 { img.push(0u8) }
+    let magic: [u8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for i in 0u64..8u64 { img[i] = magic[i] }
+    img[30u64] = 9u8
+    img[32u64] = 6u8
+    img[44u64] = 1u8
+    img[48u64] = 1u8
+    img[76u64] = 0u8
+    img[512u64 + 4u64] = 1u8
+    let parsed = CfbArchive.parse(img.view_of(), calc_security.LoadBudgets.default())
+    assert parsed is .Err(.CycleInFat)
+}
+
+test "real dnacalc fixtures load" {
+    let budgets = calc_security.LoadBudgets.default()
+    let base = "/home/antigravity/DnaCalc/DnaCalc/crates/calc-doc/tests/fixtures"
+
+    provide { std.sys.SystemFs } {
+        let xlsx_b = (try std.sys.Fs.read("${base}/dc_5sr/features.xlsx")).ok() ?? { assert false; return }
+        let xdoc = read_xlsx(xlsx_b.view_of(), budgets).ok() ?? { assert false; return }
+        assert xdoc.sheets.len() >= 1u64
+
+        let xlsb_b = (try std.sys.Fs.read("${base}/dc_5sr/features.xlsb")).ok() ?? { assert false; return }
+        let bdoc = read_xlsb_bytes(xlsb_b.view_of(), budgets).ok() ?? { assert false; return }
+        assert bdoc.sheets.len() >= 1u64
+
+        let xlsb_m = (try std.sys.Fs.read("${base}/dc_xuw/macro-sheet.xlsb")).ok() ?? { assert false; return }
+        let mdoc = read_xlsb_bytes(xlsb_m.view_of(), budgets).ok() ?? { assert false; return }
+        assert mdoc.sheets.len() >= 1u64
+
+        let xls_b = (try std.sys.Fs.read("${base}/dc_4j0e/FormsWorkbook.xls")).ok() ?? { assert false; return }
+        let ldoc = read_xls_bytes(xls_b.view_of(), budgets).ok() ?? { assert false; return }
+        assert ldoc.sheets.len() >= 1u64
+    }
+}

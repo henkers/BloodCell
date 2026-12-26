@@ -1,0 +1,17 @@
+/// `calc_engine`: Multi-sheet incremental dependency graph, dynamic spills,
+/// iterative convergence (PR-4A safe), bounded 1D/2D DataTables (C-19 safe),
+/// and optional parallel wave recalculation via `std.tasks.par_map`.
+/// Pure Blood (`caps: []`, zero unsafe, WASM32-clean for `recalc`).
+Package {
+    name: "calc_engine"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_soft87" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_func" }
+        Dep { name: "calc_fml" }
+    ]
+}

@@ -1,0 +1,113 @@
+namespace calc_doc
+
+// RFC 4180 CSV / TSV reader and writer.
+
+pub fn read_delimited(text: str, delim: u8) -> WorkbookDoc {
+    let doc = WorkbookDoc.new()
+    let sh = SheetDoc.new("Sheet1", 1u32)
+    let b: [u8] = text
+    let row: u32 = 1u32
+    let col: u32 = 1u32
+    let i: u64 = 0u64
+    let field = std.bytes.Bytes.with_capacity(32u64)
+    let in_quote = false
+    let row_has_data = false
+    while i < b.len {
+        let ch = b[i]
+        if in_quote {
+            if ch == 34u8 {
+                if i + 1u64 < b.len && b[i + 1u64] == 34u8 {
+                    field.push_byte(34u8)
+                    i += 2u64
+                } else {
+                    in_quote = false
+                    i += 1u64
+                }
+            } else {
+                field.push_byte(ch)
+                i += 1u64
+            }
+        } else if ch == 34u8 && field.len() == 0u64 {
+            in_quote = true
+            row_has_data = true
+            i += 1u64
+        } else if ch == delim {
+            push_csv_cell(mut sh, row, col, field)
+            field.clear()
+            col += 1u32
+            row_has_data = true
+            i += 1u64
+        } else if ch == 10u8 || ch == 13u8 {
+            if ch == 13u8 && i + 1u64 < b.len && b[i + 1u64] == 10u8 { i += 2u64 } else { i += 1u64 }
+            if row_has_data || field.len() > 0u64 {
+                push_csv_cell(mut sh, row, col, field)
+                field.clear()
+            }
+            row += 1u32
+            col = 1u32
+            row_has_data = false
+        } else {
+            field.push_byte(ch)
+            row_has_data = true
+            i += 1u64
+        }
+    }
+    if row_has_data || field.len() > 0u64 {
+        push_csv_cell(mut sh, row, col, field)
+    }
+    doc.sheets = [sh]
+    doc.format_tag = if delim == 9u8 { "tsv" } else { "csv" }
+    doc
+}
+
+fn push_csv_cell(mut sh: SheetDoc, row: u32, col: u32, field: std.bytes.Bytes) {
+    let s = (try field.to_str()).ok() ?? ""
+    if s.is_empty() { return }
+    let parsed_x = std.num.parse_f64(s) catch { _ => std.f64.NAN }
+    let val = if parsed_x.is_finite() {
+        calc_value.val_num(parsed_x)
+    } else if calc_value.ascii_eq_ci(s, "TRUE") {
+        calc_value.val_bool(true)
+    } else if calc_value.ascii_eq_ci(s, "FALSE") {
+        calc_value.val_bool(false)
+    } else {
+        calc_value.val_text(s)
+    }
+    sh.cells.push(CellDoc {
+        row, col, value: val, formula: "", num_fmt: "General", style_idx: 0u32, origin: .Entered
+    })
+}
+
+pub fn write_delimited(sh: SheetDoc, delim: u8) -> str {
+    let max_r: u32 = 0u32
+    let max_c: u32 = 0u32
+    let grid = Map.new<u64, str>()
+    for c in sh.cells {
+        if c.row > max_r { max_r = c.row }
+        if c.col > max_c { max_c = c.col }
+        let key = (c.row.to_u64() << 16u64) | c.col.to_u64()
+        grid.insert(key, c.value.to_display_str())
+    }
+    let out = ""
+    let d_str = if delim == 9u8 { "\t" } else { "," }
+    for r in 1u32..(max_r + 1u32) {
+        for c in 1u32..(max_c + 1u32) {
+            if c > 1u32 { out.push(d_str) }
+            let key = (r.to_u64() << 16u64) | c.to_u64()
+            let txt = grid.get_cloned(key) ?? ""
+            let needs_q = txt.contains(",") || txt.contains("\t") || txt.contains("\"") || txt.contains("\n") || txt.contains("\r")
+            if needs_q {
+                out.push("\"")
+                let tb: [u8] = txt
+                for ch in tb {
+                    if ch == 34u8 { out.push("\"\"") } else { out.push_byte(ch) }
+                }
+                out.push("\"")
+            } else {
+                out.push(txt)
+            }
+        }
+        out.push("\n")
+    }
+    out
+}

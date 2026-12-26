@@ -1,0 +1,241 @@
+namespace calc_fml
+
+// Sparse formula evaluation host: cell storage, sheet bounds (for fast whole-col/row clipping),
+// defined names, spill registry, read tracking, and step recording for Formula Explorer.
+
+/// Collision-free 64-bit packed cell key over the full 1,048,576 x 16,384 Excel grid.
+/// `(row - 1)` uses 20 bits (0..=1_048_575), `(col - 1)` uses 14 bits (0..=16_383), sheet uses 30 bits.
+pub fn pack_cell_key(sheet: u32, row: u32, col: u32) -> u64 {
+    (sheet.to_u64() << 34u64) | ((row - 1u32).to_u64() << 14u64) | (col - 1u32).to_u64()
+}
+
+pub fn unpack_cell_key(packed: u64) -> (u32, u32, u32) {
+    let col = ((packed & 0x3FFFu64) + 1u64).to_u32()
+    let row = (((packed >> 14u64) & 0xFFFFFu64) + 1u64).to_u32()
+    let sheet = (packed >> 34u64).to_u32()
+    (sheet, row, col)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SheetBounds {
+    pub min_row: u32
+    pub max_row: u32
+    pub min_col: u32
+    pub max_col: u32
+    pub has_cells: bool
+}
+
+pub fn SheetBounds.empty() -> SheetBounds {
+    SheetBounds { min_row: 0u32, max_row: 0u32, min_col: 0u32, max_col: 0u32, has_cells: false }
+}
+
+pub fn SheetBounds.include(mut b: SheetBounds, row: u32, col: u32) {
+    if !b.has_cells {
+        b.min_row = row; b.max_row = row
+        b.min_col = col; b.max_col = col
+        b.has_cells = true
+    } else {
+        if row < b.min_row { b.min_row = row }
+        if row > b.max_row { b.max_row = row }
+        if col < b.min_col { b.min_col = col }
+        if col > b.max_col { b.max_col = col }
+    }
+}
+
+@derive(Eq, Show)
+pub struct EvalStep {
+    pub start: u64
+    pub len: u64
+    pub depth: u32
+    pub value: calc_value.CellValue
+}
+
+pub struct EvalHost {
+    pub sheets: Vec<str>
+    pub cells: Map<u64, calc_value.CellValue>
+    pub formulas: Map<u64, str>
+    pub bounds: Vec<SheetBounds>
+    pub names: Map<str, str>
+    pub spill_areas: Map<u64, calc_value.GridArea>
+    pub anchor: calc_value.CellKey
+    pub env: calc_func.FuncEnv
+    pub reads: Vec<calc_value.GridArea>
+    pub record_steps: bool
+    pub steps: Vec<EvalStep>
+    pub call_depth: u32
+    pub udf_user: u64
+    pub udf_cb: Option<fn(u64, str, [calc_value.CellValue]) -> Option<calc_value.CellValue>>
+}
+
+pub fn EvalHost.new() -> EvalHost {
+    let sheets: Vec<str> = ["Sheet1"]
+    let bounds: Vec<SheetBounds> = [SheetBounds.empty()]
+    let anchor = calc_value.CellKey.bottom_right_default()
+    EvalHost {
+        sheets,
+        cells: Map.new<u64, calc_value.CellValue>(),
+        formulas: Map.new<u64, str>(),
+        bounds,
+        names: Map.new<str, str>(),
+        spill_areas: Map.new<u64, calc_value.GridArea>(),
+        anchor,
+        env: calc_func.FuncEnv.default(),
+        reads: [],
+        record_steps: false,
+        steps: [],
+        call_depth: 0u32,
+        udf_user: 0u64,
+        udf_cb: .None,
+    }
+}
+
+pub fn EvalHost.ensure_sheet(mut h: EvalHost, name: str) -> u32 {
+    for i in 0u64..h.sheets.len() {
+        if calc_value.ascii_eq_ci(h.sheets[i], name) { return i.to_u32() }
+    }
+    let id = h.sheets.len().to_u32()
+    h.sheets.push(name.clone())
+    h.bounds.push(SheetBounds.empty())
+    id
+}
+
+pub fn EvalHost.find_sheet(h: EvalHost, name: str) -> Option<u32> {
+    if name.is_empty() { return .Some(h.anchor.sheet().id) }
+    for i in 0u64..h.sheets.len() {
+        if calc_value.ascii_eq_ci(h.sheets[i], name) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn EvalHost.sheet_name(h: EvalHost, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx < h.sheets.len() { h.sheets[idx].clone() } else { "Sheet1" }
+}
+
+pub fn EvalHost.set_cell(mut h: EvalHost, sheet: u32, row: u32, col: u32, move val: calc_value.CellValue) {
+    if row == 0u32 || row > calc_value.MAX_ROWS || col == 0u32 || col > calc_value.MAX_COLUMNS { return }
+    let idx = sheet.to_u64()
+    while h.bounds.len() <= idx {
+        h.sheets.push("Sheet${h.sheets.len() + 1u64}")
+        h.bounds.push(SheetBounds.empty())
+    }
+    let key = pack_cell_key(sheet, row, col)
+    if val.is_empty() {
+        let _ = h.cells.remove(key)
+    } else {
+        h.cells.insert(key, move val)
+        let b = h.bounds[idx]
+        b.include(row, col)
+        h.bounds[idx] = b
+    }
+}
+
+pub fn EvalHost.get_cell(h: EvalHost, sheet: u32, row: u32, col: u32) -> calc_value.CellValue {
+    let key = pack_cell_key(sheet, row, col)
+    if h.cells.get_cloned(key) is .Some(v) { v } else { .Empty }
+}
+
+pub fn EvalHost.set_name(mut h: EvalHost, name: str, formula_text: str) {
+    let key = calc_value.ascii_upper(name)
+    h.names.insert(key, formula_text.clone())
+}
+
+pub fn EvalHost.get_name(h: EvalHost, name: str) -> Option<str> {
+    let key = calc_value.ascii_upper(name)
+    h.names.get_cloned(key)
+}
+
+pub fn EvalHost.record_read(mut h: EvalHost, area: calc_value.GridArea) {
+    h.reads.push(area)
+}
+
+pub fn EvalHost.clear_trace(mut h: EvalHost) {
+    h.reads.clear()
+    h.steps.clear()
+}
+
+pub fn EvalHost.record_step(mut h: EvalHost, start: u64, len: u64, depth: u32, val: calc_value.CellValue) {
+    if h.record_steps {
+        h.steps.push(EvalStep { start, len, depth, value: val.clone() })
+    }
+}
+
+/// Parses an address such as `B2`, `Sheet2!A1:C5`, or `'My Sheet'!$A$1`.
+pub fn parse_address(mut h: EvalHost, addr: str, create_sheet: bool) -> Option<calc_value.GridArea> {
+    let trimmed = addr.trim()
+    let b: [u8] = trimmed
+    let bang: i64 = -1i64
+    let in_q = false
+    for i in 0u64..b.len {
+        if b[i] == 39u8 { in_q = !in_q }
+        else if b[i] == 33u8 && !in_q { bang = i.to_i64(); break }
+    }
+    let sheet_id = h.anchor.sheet().id
+    let ref_part = trimmed.clone()
+    if bang >= 0i64 {
+        let bu = bang.to_u64()
+        let raw_sh = slice_utf8(trimmed, 0u64, bu)
+        let sh = calc_syntax.unquote_sheet(raw_sh)
+        if create_sheet {
+            sheet_id = h.ensure_sheet(sh)
+        } else {
+            let .Some(id) = h.find_sheet(sh) else { return .None }
+            sheet_id = id
+        }
+        ref_part = slice_utf8(trimmed, bu + 1u64, b.len)
+    }
+    let sid = calc_value.SheetId.new(sheet_id)
+    let rb: [u8] = ref_part
+    let colon: i64 = -1i64
+    for i in 0u64..rb.len {
+        if rb[i] == 58u8 { colon = i.to_i64(); break }
+    }
+    if colon >= 0i64 {
+        let cu = colon.to_u64()
+        let p1 = slice_utf8(ref_part, 0u64, cu)
+        let p2 = slice_utf8(ref_part, cu + 1u64, rb.len)
+        let .Some((r1, c1, _, _)) = calc_value.parse_a1(p1) else { return .None }
+        let .Some((r2, c2, _, _)) = calc_value.parse_a1(p2) else { return .None }
+        return (try calc_value.GridArea.from_bounds(sid,
+            if r1 < r2 { r1 } else { r2 },
+            if c1 < c2 { c1 } else { c2 },
+            if r1 > r2 { r1 } else { r2 },
+            if c1 > c2 { c1 } else { c2 })).ok()
+    }
+    let .Some((r, c, _, _)) = calc_value.parse_a1(ref_part) else { return .None }
+    (try calc_value.GridArea.from_bounds(sid, r, c, r, c)).ok()
+}
+
+/// Formats a GridArea as `"Sheet1!B1:B3"` or `"Sheet1!B1"`.
+pub fn format_area(h: EvalHost, a: calc_value.GridArea) -> str {
+    let sh = h.sheet_name(a.sheet().id)
+    let needs_q = false
+    let sb: [u8] = sh
+    for ch in sb {
+        if ch == 32u8 || ch == 39u8 || ch == 33u8 || ch == 45u8 { needs_q = true; break }
+    }
+    let prefix = if needs_q { "'${sh}'!" } else { "${sh}!" }
+    let p1 = calc_value.format_a1(a.top(), a.left())
+    if a.is_single_cell() { return "${prefix}${p1}" }
+    let p2 = calc_value.format_a1(a.bottom(), a.right())
+    "${prefix}${p1}:${p2}"
+}
+
+pub fn slice_utf8(s: str, start: u64, end: u64) -> str {
+    let b: [u8] = s
+    if start >= end || start >= b.len { return "" }
+    let e = if end < b.len { end } else { b.len }
+    let out = std.bytes.Bytes.with_capacity(e - start)
+    out.push_bytes(b[start..e])
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Clips a whole-column or whole-row area to the sheet's used bounds so aggregates stay O(used).
+pub fn EvalHost.clip_to_used(h: EvalHost, a: calc_value.GridArea) -> Option<calc_value.GridArea> {
+    let idx = a.sheet().id.to_u64()
+    if idx >= h.bounds.len() { return .None }
+    let b = h.bounds[idx]
+    if !b.has_cells { return .None }
+    let used = (try calc_value.GridArea.from_bounds(a.sheet(), b.min_row, b.min_col, b.max_row, b.max_col)).ok() ?? { return .None }
+    a.intersection(used)
+}

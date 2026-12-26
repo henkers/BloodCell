@@ -1,0 +1,15 @@
+namespace calc_wasm
+
+/// Evaluates a UTF-8 Excel formula and writes its UTF-8 display result into `out`.
+/// Returns bytes written on success, or negative code if `out` is too small / invalid UTF-8.
+@export("bc_eval_utf8")
+pub fn bc_eval_utf8(formula_utf8: [u8], mut out: [u8]) -> i32 {
+    let formula = (try std.text.from_utf8_slice(formula_utf8)).ok() ?? { return -1i32 }
+    let h = calc_fml.EvalHost.new()
+    let val = calc_fml.eval_formula(mut h, formula)
+    let txt = val.to_display_str()
+    let tb: [u8] = txt
+    if tb.len > out.len { return -2i32 }
+    for i in 0u64..tb.len { out[i] = tb[i] }
+    tb.len.to_i32()
+}

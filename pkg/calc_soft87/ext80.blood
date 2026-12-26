@@ -1,0 +1,501 @@
+namespace calc_soft87
+
+/// An x87 80-bit extended value: bytes 0..8 = 64-bit significand with explicit integer bit,
+/// bytes 8..10 = sign bit + 15-bit biased exponent (bias 16383).
+@derive(Copy, Eq)
+pub struct Ext80 {
+    pub b0: u8
+    pub b1: u8
+    pub b2: u8
+    pub b3: u8
+    pub b4: u8
+    pub b5: u8
+    pub b6: u8
+    pub b7: u8
+    pub b8: u8
+    pub b9: u8
+}
+
+pub const CW_PC64_RN: u16 = 0x133Fu16
+pub const CW_PC53_RN: u16 = 0x123Fu16
+pub const CW_PC24_RN: u16 = 0x103Fu16
+pub const CW_PC64_RZ: u16 = 0x1F3Fu16
+
+pub const BIAS: i32 = 16383i32
+
+@derive(Copy, Eq)
+pub enum Rc {
+    Nearest
+    Down
+    Up
+    Zero
+}
+
+@inline(always)
+pub fn rc_of(cw: u16) -> Rc {
+    match (cw >> 10u16) & 3u16 {
+        0u16 => .Nearest
+        1u16 => .Down
+        2u16 => .Up
+        _ => .Zero
+    }
+}
+
+@inline(always)
+pub fn precision_of(cw: u16) -> u32 {
+    match (cw >> 8u16) & 3u16 {
+        0u16 => 24u32
+        2u16 => 53u32
+        _ => 64u32
+    }
+}
+
+@inline(always)
+pub fn transcendental_cw(cw: u16) -> u16 {
+    cw | 0x0300u16
+}
+
+@derive(Copy, Eq)
+pub enum ExtClass {
+    Zero
+    Finite
+    Inf
+    Nan
+}
+
+@derive(Copy)
+pub struct Unpacked {
+    pub neg: bool
+    pub class: ExtClass
+    pub exp: i32
+    pub sig: u64
+}
+
+@inline(always)
+pub fn ext_sig(x: Ext80) -> u64 {
+    x.b0.to_u64()
+        | (x.b1.to_u64() << 8u64)
+        | (x.b2.to_u64() << 16u64)
+        | (x.b3.to_u64() << 24u64)
+        | (x.b4.to_u64() << 32u64)
+        | (x.b5.to_u64() << 40u64)
+        | (x.b6.to_u64() << 48u64)
+        | (x.b7.to_u64() << 56u64)
+}
+
+@inline(always)
+pub fn ext_se(x: Ext80) -> u16 {
+    x.b8.to_u16() | (x.b9.to_u16() << 8u16)
+}
+
+@inline(always)
+pub fn ext_neg(x: Ext80) -> bool { (x.b9 & 0x80u8) != 0u8 }
+
+@inline(always)
+pub fn ext_from_parts(neg: bool, biased: u16, sig: u64) -> Ext80 {
+    let se = biased | (if neg { 0x8000u16 } else { 0u16 })
+    Ext80 {
+        b0: (sig & 0xFFu64).to_u8()
+        b1: ((sig >> 8u64) & 0xFFu64).to_u8()
+        b2: ((sig >> 16u64) & 0xFFu64).to_u8()
+        b3: ((sig >> 24u64) & 0xFFu64).to_u8()
+        b4: ((sig >> 32u64) & 0xFFu64).to_u8()
+        b5: ((sig >> 40u64) & 0xFFu64).to_u8()
+        b6: ((sig >> 48u64) & 0xFFu64).to_u8()
+        b7: ((sig >> 56u64) & 0xFFu64).to_u8()
+        b8: (se & 0xFFu16).to_u8()
+        b9: ((se >> 8u16) & 0xFFu16).to_u8()
+    }
+}
+
+pub fn ext_const(biased: u16, sig: u64) -> Ext80 {
+    ext_from_parts(false, biased, sig)
+}
+
+pub fn ext_zero(neg: bool) -> Ext80 { ext_from_parts(neg, 0u16, 0u64) }
+pub fn ext_inf(neg: bool) -> Ext80 { ext_from_parts(neg, 0x7FFFu16, 0x8000_0000_0000_0000u64) }
+pub fn ext_indefinite() -> Ext80 { ext_from_parts(true, 0x7FFFu16, 0xC000_0000_0000_0000u64) }
+
+pub fn ext_pack(neg: bool, exp: i32, sig: u64) -> Ext80 {
+    let biased = exp + BIAS
+    if biased >= 0x7FFFi32 { return ext_inf(neg) }
+    if biased <= 0i32 { return ext_zero(neg) }
+    ext_from_parts(neg, biased.to_u16(), sig)
+}
+
+pub fn ext_unpack(x: Ext80) -> Unpacked {
+    let sig = ext_sig(x)
+    let se = ext_se(x)
+    let neg = (se & 0x8000u16) != 0u16
+    let biased = (se & 0x7FFFu16).to_i32()
+    if biased == 0x7FFFi32 {
+        let cls = if (sig << 1u64) == 0u64 { ExtClass.Inf } else { ExtClass.Nan }
+        return Unpacked { neg, class: cls, exp: 0i32, sig }
+    }
+    if sig == 0u64 {
+        return Unpacked { neg, class: .Zero, exp: 0i32, sig: 0u64 }
+    }
+    let exp0 = if biased == 0i32 { 1i32 - BIAS } else { biased - BIAS }
+    let lz = sig.leading_zeros().to_i32()
+    Unpacked { neg, class: .Finite, exp: exp0 - lz, sig: sig << lz.to_u64() }
+}
+
+@derive(Copy, Eq)
+enum Rest { Zero, Below, Half, Above }
+
+@overflow(wrap)
+pub fn round_shift(v: U128, shift: u32, sticky: bool, neg: bool, rc: Rc) -> U128 {
+    let keep = U128_ZERO
+    let rest: Rest = .Zero
+    if shift == 0u32 {
+        keep = v
+        rest = if sticky { .Below } else { .Zero }
+    } else if shift <= 128u32 {
+        keep = if shift == 128u32 { U128_ZERO } else { u128_shr(v, shift) }
+        let low = if shift == 128u32 { v } else { u128_and(v, u128_low_mask(shift)) }
+        let half = u128_shl(U128_ONE, shift - 1u32)
+        if u128_is_zero(low) && !sticky {
+            rest = .Zero
+        } else if u128_lt(low, half) {
+            rest = .Below
+        } else if u128_eq(low, half) {
+            rest = if sticky { .Above } else { .Half }
+        } else {
+            rest = .Above
+        }
+    } else {
+        keep = U128_ZERO
+        rest = if u128_is_zero(v) && !sticky { .Zero } else { .Below }
+    }
+    let up = match rc {
+        .Nearest => rest is .Above || (rest is .Half && (keep.lo & 1u64) == 1u64)
+        .Zero => false
+        .Up => !(rest is .Zero) && !neg
+        .Down => !(rest is .Zero) && neg
+    }
+    if up { u128_add(keep, U128_ONE) } else { keep }
+}
+
+@overflow(wrap)
+pub fn round_pack(neg: bool, e_in: i32, m: U128, sticky: bool, p: u32, rc: Rc) -> Ext80 {
+    let keep = round_shift(m, 128u32 - p, sticky, neg, rc)
+    let e = e_in
+    if !u128_is_zero(u128_shr(keep, p)) {
+        keep = u128_shr(keep, 1u32)
+        e += 1i32
+    }
+    ext_pack(neg, e, u128_shl(keep, 64u32 - p).lo)
+}
+
+pub fn normalize_round_pack(neg: bool, e: i32, m: U128, sticky: bool, p: u32, rc: Rc) -> Ext80 {
+    let lz = u128_leading_zeros(m)
+    round_pack(neg, e - lz.to_i32(), u128_shl(m, lz), sticky, p, rc)
+}
+
+@overflow(wrap)
+pub fn ext_from_f64(x: f64) -> Ext80 {
+    let bits = x.to_bits()
+    let neg = (bits >> 63u64) != 0u64
+    let biased = ((bits >> 52u64) & 0x7FFu64).to_i32()
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if biased == 0x7FFi32 {
+        if frac == 0u64 { return ext_inf(neg) }
+        return ext_from_parts(neg, 0x7FFFu16, 0xC000_0000_0000_0000u64 | (frac << 11u64))
+    }
+    if biased == 0i32 {
+        if frac == 0u64 { return ext_zero(neg) }
+        let lz = frac.leading_zeros().to_i32()
+        return ext_pack(neg, (63i32 - lz) - 1074i32, frac << lz.to_u64())
+    }
+    ext_pack(neg, biased - 1023i32, (frac | (1u64 << 52u64)) << 11u64)
+}
+
+@overflow(wrap)
+pub fn ext_to_f64(x: Ext80, cw: u16) -> f64 {
+    let u = ext_unpack(x)
+    let sign = if u.neg { 1u64 << 63u64 } else { 0u64 }
+    match u.class {
+        .Zero => return std.f64.from_bits(sign)
+        .Inf => return std.f64.from_bits(sign | 0x7FF0_0000_0000_0000u64)
+        .Nan => return std.f64.from_bits(sign | 0x7FF8_0000_0000_0000u64 | ((u.sig << 1u64) >> 12u64))
+        .Finite => {}
+    }
+    let rc = rc_of(cw)
+    let to_inf = match rc {
+        .Nearest => true
+        .Zero => false
+        .Up => !u.neg
+        .Down => u.neg
+    }
+    let ovf = std.f64.from_bits(if to_inf { sign | 0x7FF0_0000_0000_0000u64 } else { sign | 0x7FEF_FFFF_FFFF_FFFFu64 })
+    if u.exp > 1023i32 { return ovf }
+    if u.exp >= -1022i32 {
+        let keep = round_shift(u128_from_u64(u.sig), 11u32, false, u.neg, rc).lo
+        let e = u.exp
+        if (keep >> 53u64) != 0u64 {
+            keep = keep >> 1u64
+            e += 1i32
+        }
+        if e > 1023i32 { return ovf }
+        return std.f64.from_bits(sign | (((e + 1023i32).to_u64()) << 52u64) | (keep & 0x000F_FFFF_FFFF_FFFFu64))
+    }
+    let shift = (-(u.exp + 1011i32)).to_u32()
+    let keep = round_shift(u128_from_u64(u.sig), shift, false, u.neg, rc).lo
+    std.f64.from_bits(sign | keep)
+}
+
+pub fn ext_pi() -> Ext80 { ext_pack(false, 1i32, 0xC90F_DAA2_2168_C235u64) }
+pub fn ext_l2e() -> Ext80 { ext_pack(false, 0i32, 0xB8AA_3B29_5C17_F0BCu64) }
+pub fn ext_l2t() -> Ext80 { ext_pack(false, 1i32, 0xD49A_784B_CD1B_8AFEu64) }
+pub fn ext_ln2() -> Ext80 { ext_pack(false, -1i32, 0xB172_17F7_D1CF_79ACu64) }
+pub fn ext_lg2() -> Ext80 { ext_pack(false, -2i32, 0x9A20_9A84_FBCF_F799u64) }
+pub fn ext_one() -> Ext80 { ext_pack(false, 0i32, 0x8000_0000_0000_0000u64) }
+
+pub fn ext_abs(x: Ext80, _cw: u16) -> Ext80 {
+    Ext80 { b9: x.b9 & 0x7Fu8, ..x }
+}
+
+pub fn ext_chs(x: Ext80, _cw: u16) -> Ext80 {
+    Ext80 { b9: x.b9 ^ 0x80u8, ..x }
+}
+
+fn round_finite(u: Unpacked, cw: u16) -> Ext80 {
+    round_pack(u.neg, u.exp, u128_from_parts(u.sig, 0u64), false, precision_of(cw), rc_of(cw))
+}
+
+@overflow(wrap)
+fn add_unpacked(a: Unpacked, b: Unpacked, cw: u16) -> Ext80 {
+    let rc = rc_of(cw)
+    match (a.class, b.class) {
+        (.Nan, _) | (_, .Nan) => return ext_indefinite()
+        (.Inf, .Inf) => return if a.neg == b.neg { ext_inf(a.neg) } else { ext_indefinite() }
+        (.Inf, _) => return ext_inf(a.neg)
+        (_, .Inf) => return ext_inf(b.neg)
+        (.Zero, .Zero) => {
+            let neg = if a.neg == b.neg { a.neg } else { rc is .Down }
+            return ext_zero(neg)
+        }
+        (.Zero, _) => return round_finite(b, cw)
+        (_, .Zero) => return round_finite(a, cw)
+        _ => {}
+    }
+    let a_bigger = a.exp > b.exp || (a.exp == b.exp && a.sig >= b.sig)
+    let big = if a_bigger { a } else { b }
+    let small = if a_bigger { b } else { a }
+    let d = (big.exp - small.exp).to_u32()
+    let mb = u128_shl(u128_from_u64(big.sig), 62u32)
+    let ms0 = u128_shl(u128_from_u64(small.sig), 62u32)
+    let ms = if d == 0u32 {
+        ms0
+    } else if d >= 126u32 {
+        U128_ONE
+    } else {
+        let lost = !u128_is_zero(u128_and(ms0, u128_low_mask(d)))
+        let shifted = u128_shr(ms0, d)
+        if lost { u128_or(shifted, U128_ONE) } else { shifted }
+    }
+    let s = if big.neg == small.neg { u128_add(mb, ms) } else { u128_sub(mb, ms) }
+    if u128_is_zero(s) { return ext_zero(rc is .Down) }
+    normalize_round_pack(big.neg, big.exp + 2i32, s, false, precision_of(cw), rc)
+}
+
+pub fn ext_add(a: Ext80, b: Ext80, cw: u16) -> Ext80 {
+    add_unpacked(ext_unpack(a), ext_unpack(b), cw)
+}
+
+pub fn ext_sub(a: Ext80, b: Ext80, cw: u16) -> Ext80 {
+    let ub = ext_unpack(b)
+    add_unpacked(ext_unpack(a), Unpacked { neg: !ub.neg, ..ub }, cw)
+}
+
+@overflow(wrap)
+pub fn ext_mul(a: Ext80, b: Ext80, cw: u16) -> Ext80 {
+    let ua = ext_unpack(a)
+    let ub = ext_unpack(b)
+    let neg = ua.neg != ub.neg
+    match (ua.class, ub.class) {
+        (.Nan, _) | (_, .Nan) => return ext_indefinite()
+        (.Inf, .Zero) | (.Zero, .Inf) => return ext_indefinite()
+        (.Inf, _) | (_, .Inf) => return ext_inf(neg)
+        (.Zero, _) | (_, .Zero) => return ext_zero(neg)
+        _ => {}
+    }
+    let p = u128_mul_u64_pair(ua.sig, ub.sig)
+    normalize_round_pack(neg, ua.exp + ub.exp + 1i32, p, false, precision_of(cw), rc_of(cw))
+}
+
+@overflow(wrap)
+pub fn ext_div(a: Ext80, b: Ext80, cw: u16) -> Ext80 {
+    let ua = ext_unpack(a)
+    let ub = ext_unpack(b)
+    let neg = ua.neg != ub.neg
+    match (ua.class, ub.class) {
+        (.Nan, _) | (_, .Nan) => return ext_indefinite()
+        (.Inf, .Inf) | (.Zero, .Zero) => return ext_indefinite()
+        (.Inf, _) | (_, .Zero) => return ext_inf(neg)
+        (.Zero, _) | (_, .Inf) => return ext_zero(neg)
+        _ => {}
+    }
+    let num = u128_from_parts(ua.sig, 0u64)
+    let den = ub.sig
+    let (q, r) = u128_div_rem_u64(num, den)
+    let e = ua.exp - ub.exp
+    if q.hi == 0u64 {
+        let r2 = u128_shl(u128_from_u64(r), 1u32)
+        q = u128_shl(q, 1u32)
+        if u128_ge(r2, u128_from_u64(den)) {
+            r2 = u128_sub(r2, u128_from_u64(den))
+            q.lo = q.lo | 1u64
+        }
+        e -= 1i32
+        return round_pack(neg, e, u128_shl(q, 63u32), !u128_is_zero(r2), precision_of(cw), rc_of(cw))
+    }
+    round_pack(neg, e, u128_shl(q, 63u32), r != 0u64, precision_of(cw), rc_of(cw))
+}
+
+@overflow(wrap)
+fn isqrt_u128(n: U128) -> U128 {
+    if u128_is_zero(n) { return U128_ZERO }
+    // Seed using bit-length half-shift (always exact, no f64 overflow risk)
+    let bits = 128u32 - u128_leading_zeros(n)
+    let x = u128_shl(U128_ONE, (bits + 1u32) / 2u32)
+    loop {
+        if u128_is_zero(x) { break U128_ZERO }
+        let (q, _) = u128_div_rem(n, x)
+        let (sum, carry) = u128_add_carry(x, q)
+        let next = if carry { u128_or(u128_shr(sum, 1u32), u128_from_parts(0x8000_0000_0000_0000u64, 0u64)) }
+                   else { u128_shr(sum, 1u32) }
+        if u128_ge(next, x) { break x }
+        x = next
+    }
+    loop {
+        let ok = match u128_checked_mul(x, x) {
+            .Some(sq) => u128_gt(sq, n)
+            .None => true
+        }
+        if !ok { break }
+        x = u128_sub(x, U128_ONE)
+    }
+    loop {
+        let xp = u128_add(x, U128_ONE)
+        if u128_is_zero(xp) { break }
+        let ok = match u128_checked_mul(xp, xp) {
+            .Some(sq) => !u128_gt(sq, n)
+            .None => false
+        }
+        if !ok { break }
+        x = xp
+    }
+    x
+}
+
+@overflow(wrap)
+pub fn ext_sqrt(x: Ext80, cw: u16) -> Ext80 {
+    let u = ext_unpack(x)
+    match u.class {
+        .Nan => return ext_indefinite()
+        .Zero => return x
+        .Inf => return if u.neg { ext_indefinite() } else { x }
+        .Finite => {}
+    }
+    if u.neg { return ext_indefinite() }
+    let s: u32 = if calc_value.rem_euclid_i64(u.exp.to_i64(), 2i64) == 0i64 { 63u32 } else { 64u32 }
+    let n = u128_shl(u128_from_u64(u.sig), s)
+    let root = isqrt_u128(n)
+    let rem = u128_sub(n, u128_mul(root, root))
+    let guard = if u128_is_zero(rem) { U128_ZERO }
+                else if u128_gt(rem, root) { u128_shl(u128_from_u64(3u64), 62u32) }
+                else { u128_shl(U128_ONE, 62u32) }
+    let m = u128_or(u128_shl(root, 64u32), guard)
+    let e = (u.exp - 63i32 - s.to_i32()) / 2i32 + 63i32
+    round_pack(false, e, m, false, precision_of(cw), rc_of(cw))
+}
+
+@overflow(wrap)
+pub fn ext_rndint(x: Ext80, cw: u16) -> Ext80 {
+    let u = ext_unpack(x)
+    if !(u.class is .Finite) || u.exp >= 63i32 { return x }
+    let shift = (63i32 - u.exp).to_u32()
+    let k = round_shift(u128_from_u64(u.sig), shift, false, u.neg, rc_of(cw))
+    if u128_is_zero(k) { return ext_zero(u.neg) }
+    let lz = u128_leading_zeros(k).to_i32()
+    ext_pack(u.neg, 127i32 - lz, u128_shl(k, (lz - 64i32).to_u32()).lo)
+}
+
+@overflow(wrap)
+pub fn ext_scale(x: Ext80, k: Ext80, _cw: u16) -> Ext80 {
+    let u = ext_unpack(x)
+    if !(u.class is .Finite) { return x }
+    let ku = ext_unpack(k)
+    match ku.class {
+        .Nan => return ext_indefinite()
+        .Inf => return if ku.neg { ext_zero(u.neg) } else { ext_inf(u.neg) }
+        .Zero => return x
+        .Finite => {}
+    }
+    let n: i64 = if ku.exp < 0i32 {
+        0i64
+    } else if ku.exp >= 31i32 {
+        if ku.neg { -2147483648i64 } else { 2147483648i64 }
+    } else {
+        let mag = (ku.sig >> (63i32 - ku.exp).to_u64()).to_i64()
+        if ku.neg { -mag } else { mag }
+    }
+    let e = u.exp.to_i64() + n
+    if e > 1073741823i64 { return ext_inf(u.neg) }
+    if e < -1073741823i64 { return ext_zero(u.neg) }
+    ext_pack(u.neg, e.to_i32(), u.sig)
+}
+
+/// Exact x87 `FPREM1` IEEE remainder and low quotient bits `(rem, q & 7)`.
+@overflow(wrap)
+pub fn ext_prem1_quo(a: Ext80, b: Ext80, _cw: u16) -> (Ext80, u8) {
+    let ua = ext_unpack(a)
+    let ub = ext_unpack(b)
+    match (ua.class, ub.class) {
+        (.Nan, _) | (_, .Nan) | (.Inf, _) | (_, .Zero) => return (ext_indefinite(), 0u8)
+        (.Zero, _) | (_, .Inf) => return (a, 0u8)
+        _ => {}
+    }
+    let exp_diff = ua.exp - ub.exp
+    if exp_diff < -1i32 {
+        return (a, 0u8)
+    }
+    // Exact binary remainder of (ua.sig * 2^exp_diff) / ub.sig, tracking q mod 8.
+    let div = u128_from_u64(ub.sig)
+    let rem2 = u128_from_u64(ua.sig)
+    let q_mod8: u8 = 0u8
+    if exp_diff >= 0i32 {
+        let s = exp_diff
+        loop {
+            let bit: u8 = 0u8
+            if u128_ge(rem2, div) {
+                rem2 = u128_sub(rem2, div)
+                bit = 1u8
+            }
+            q_mod8 = ((q_mod8 << 1u8) | bit) & 7u8
+            if s == 0i32 { break }
+            rem2 = u128_shl(rem2, 1u32)
+            s -= 1i32
+        }
+    }
+    // IEEE round-to-nearest-even: if 2 * rem2 > div, or (2 * rem2 == div && (q_mod8 & 1) == 1)
+    let two_r = u128_shl(rem2, 1u32)
+    let neg_out = ua.neg
+    let final_rem = rem2
+    let round_up = u128_gt(two_r, div) || (u128_eq(two_r, div) && (q_mod8 & 1u8) != 0u8)
+    if round_up {
+        final_rem = u128_sub(div, rem2)
+        neg_out = !ua.neg
+        q_mod8 = (q_mod8 + 1u8) & 7u8
+    }
+    if u128_is_zero(final_rem) {
+        return (ext_zero(ua.neg), q_mod8)
+    }
+    let lz = u128_leading_zeros(final_rem).to_i32()
+    // final_rem represents final_rem * 2^(ub.exp - 63)
+    let sig = u128_shl(final_rem, (lz - 64i32).to_u32()).lo
+    let out_exp = ub.exp + (64i32 - lz)
+    (ext_pack(neg_out, out_exp, sig), q_mod8)
+}
+

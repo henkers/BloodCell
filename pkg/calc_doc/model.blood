@@ -1,0 +1,246 @@
+namespace calc_doc
+
+// Shared workbook document model across XLSX, XLSM, XLSB, XLS, and CSV codecs.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CellOrigin {
+    Entered
+    Calculated
+    FromFile
+    OutOfDate
+    Unsupported
+}
+
+pub fn CellOrigin.dna_state_code(o: CellOrigin) -> u16 {
+    match o {
+        .Entered => 0u16
+        .Calculated => 1u16
+        .FromFile => 2u16
+        .OutOfDate => 3u16
+        .Unsupported => 4u16
+    }
+}
+
+@derive(Eq, Show)
+pub struct CellDoc {
+    pub row: u32
+    pub col: u32
+    pub value: calc_value.CellValue
+    pub formula: str
+    pub num_fmt: str
+    pub style_idx: u32
+    pub origin: CellOrigin
+}
+
+@derive(Eq, Show)
+pub struct MergedRange {
+    pub top: u32
+    pub left: u32
+    pub bottom: u32
+    pub right: u32
+}
+
+@derive(Eq, Show)
+pub struct DrawingAnchor {
+    pub name: str
+    pub from_row: u32
+    pub from_col: u32
+    pub to_row: u32
+    pub to_col: u32
+}
+
+@derive(Eq, Show)
+pub struct TableDoc {
+    pub name: str
+    pub area_ref: str
+    pub columns: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct SheetDoc {
+    pub name: str
+    pub sheet_id: u32
+    pub cells: Vec<CellDoc>
+    pub merged: Vec<MergedRange>
+    pub drawings: Vec<DrawingAnchor>
+    pub tables: Vec<TableDoc>
+    pub col_widths: Map<u32, f64>
+    pub row_heights: Map<u32, f64>
+}
+
+pub fn SheetDoc.new(name: str, sheet_id: u32) -> SheetDoc {
+    SheetDoc {
+        name: name.clone(),
+        sheet_id,
+        cells: [],
+        merged: [],
+        drawings: [],
+        tables: [],
+        col_widths: Map.new<u32, f64>(),
+        row_heights: Map.new<u32, f64>(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct VbaModuleSource {
+    pub name: str
+    pub source: str
+}
+
+@derive(Eq, Show)
+pub struct VbaPayload {
+    pub has_vba: bool
+    pub raw_bin: Vec<u8>
+    pub modules: Vec<VbaModuleSource>
+}
+
+pub fn VbaPayload.empty() -> VbaPayload {
+    VbaPayload { has_vba: false, raw_bin: [], modules: [] }
+}
+
+@derive(Eq, Show)
+pub struct DefinedNameDoc {
+    pub name: str
+    pub formula: str
+}
+
+@derive(Eq, Show)
+pub struct WorkbookDoc {
+    pub date_sys: calc_value.DateSystem
+    pub sheets: Vec<SheetDoc>
+    pub defined_names: Vec<DefinedNameDoc>
+    pub num_fmts: Map<u32, str>
+    pub vba: VbaPayload
+    pub format_tag: str
+    pub encrypted: bool
+    pub spin_count: u64
+    pub warnings: Vec<str>
+}
+
+pub fn WorkbookDoc.new() -> WorkbookDoc {
+    let sheets: Vec<SheetDoc> = [SheetDoc.new("Sheet1", 1u32)]
+    WorkbookDoc {
+        date_sys: .System1900,
+        sheets,
+        defined_names: [],
+        num_fmts: Map.new<u32, str>(),
+        vba: VbaPayload.empty(),
+        format_tag: "xlsx",
+        encrypted: false,
+        spin_count: 0u64,
+        warnings: [],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DocError {
+    Malformed
+    Truncated
+    UnsupportedFormat
+    EncryptedTooExpensive
+    DrawingOutOfBounds
+    CycleInFat
+    ZipFailed
+    XmlFailed
+    BudgetExceeded
+}
+
+pub fn read_u16_le(b: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > b.len { return .None }
+    .Some(b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16))
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > b.len { return .None }
+    .Some(b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32))
+}
+
+pub fn read_i32_le(b: [u8], off: u64) -> Option<i32> {
+    let .Some(u) = read_u32_le(b, off) else { return .None }
+    .Some(u.to_i32())
+}
+
+pub fn read_f64_le(b: [u8], off: u64) -> Option<f64> {
+    if off + 8u64 > b.len { return .None }
+    let bits: u64 = 0u64
+    for i in 0u64..8u64 {
+        bits = bits | (b[off + i].to_u64() << (i * 8u64))
+    }
+    .Some(std.f64.from_bits(bits))
+}
+
+pub fn slice_bytes_str(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || lo >= b.len { return "" }
+    let e = if hi < b.len { hi } else { b.len }
+    (try std.text.from_utf8_slice(b[lo..e])).ok() ?? ""
+}
+
+pub fn decode_utf16_le(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i + 1u64 < b.len {
+        let u = b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32)
+        i += 2u64
+        let cp = u
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < b.len {
+            let lo = b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32)
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 2u64
+                cp = 0x10000u32 + (((u - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+            } else { cp = 0xFFFDu32 }
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            cp = 0xFFFDu32
+        }
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp < 0x10000u32 {
+            out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Decodes BIFF8/BIFF12 compact `RK` number encoding (IEEE 754 top 30 bits or signed 30-bit int, optional /100).
+pub fn decode_rk(rk: u32) -> f64 {
+    let div100 = (rk & 1u32) != 0u32
+    let is_int = (rk & 2u32) != 0u32
+    let v: f64 = if is_int {
+        (rk.to_i32() >> 2i32).to_f64()
+    } else {
+        let bits = ((rk & 0xFFFFFFFCu32).to_u64()) << 32u64
+        std.f64.from_bits(bits)
+    }
+    if div100 { v / 100.0 } else { v }
+}
+
+/// Formats builtin OOXML `numFmtId` values to Excel format strings.
+pub fn builtin_num_fmt(id: u32) -> str {
+    match id {
+        0u32 => "General"
+        1u32 => "0"
+        2u32 => "0.00"
+        3u32 => "#,##0"
+        4u32 => "#,##0.00"
+        9u32 => "0%"
+        10u32 => "0.00%"
+        11u32 => "0.00E+00"
+        14u32 => "yyyy-mm-dd"
+        15u32 => "d mmm yyyy"
+        22u32 => "yyyy-mm-dd hh:mm"
+        49u32 => "@"
+        _ => "General"
+    }
+}

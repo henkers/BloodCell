@@ -1,0 +1,35 @@
+namespace calc_security
+
+test "uniform macro security (C-01) and MOTW (Windows + macOS quarantine)" {
+    assert is_macro_capable_ext("book.xlsm")
+    assert is_macro_capable_ext("book.XLSB")
+    assert is_macro_capable_ext("tmpl.xltm")
+    assert is_macro_capable_ext("addin.xlam")
+    assert !is_macro_capable_ext("plain.xlsx")
+    let z = parse_zone_identifier("[ZoneTransfer]\r\nZoneId=3\r\n")
+    assert z.is_untrusted()
+    assert effective_macro_policy(.Unguarded, true, z) is .Off
+    let q = parse_apple_quarantine("0083;658a1234;Safari;")
+    assert q.is_untrusted()
+    assert effective_macro_policy(.Guarded, true, q) is .Off
+    assert effective_macro_policy(.Guarded, true, .None) is .Guarded
+}
+
+test "URL allowlist (C-07/C-12), path traversal, C-15 spinCount, C-16 anchor, Mac paths" {
+    assert validate_url("https://dnacalc.com/help") is .Ok(_)
+    assert validate_url("mailto:hi@dnacalc.com") is .Ok(_)
+    assert validate_url("javascript:alert(1)") is .Err(.DisallowedUrlScheme)
+    assert validate_url("file:///etc/passwd") is .Err(.DisallowedUrlScheme)
+    assert validate_url("https://a.com/\nfoo") is .Err(.ControlCharInUrl)
+    assert validate_relative_path("xl/worksheets/sheet1.xml") is .Ok(_)
+    assert validate_relative_path("../secret") is .Err(.PathTraversal)
+    assert validate_relative_path("/etc/passwd") is .Err(.PathTraversal)
+    assert validate_relative_path("C:\\Windows\\system32") is .Err(.PathTraversal)
+    let b = LoadBudgets.default()
+    assert check_spin_count(100_000u64, b) is .Ok(_)
+    assert check_spin_count(10_000_000u64, b) is .Err(.SpinCountExceeded { .. })
+    assert check_drawing_anchor(10u64, 5u64, b) is .Ok(_)
+    assert check_drawing_anchor(2_000_000u64, 1u64, b) is .Err(.DrawingAnchorOutOfBounds { .. })
+    assert canonical_path_eq("/tmp/book.xlsx", "/private/tmp/book.xlsx")
+    assert canonical_path_eq("/var/folders/x/", "/private/var/folders/x")
+}

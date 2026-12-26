@@ -1,0 +1,142 @@
+namespace calc_value
+
+/// All 14 Excel worksheet error codes, with their exact spellings and OLE/BIFF numeric codes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExcelError {
+    Null
+    Div0
+    Value
+    Ref
+    Name
+    Num
+    NA
+    Busy
+    GettingData
+    Spill
+    Calc
+    Field
+    Blocked
+    Connect
+}
+
+pub fn ExcelError.spelling(e: ExcelError) -> str {
+    match e {
+        .Null => "#NULL!"
+        .Div0 => "#DIV/0!"
+        .Value => "#VALUE!"
+        .Ref => "#REF!"
+        .Name => "#NAME?"
+        .Num => "#NUM!"
+        .NA => "#N/A"
+        .Busy => "#BUSY!"
+        .GettingData => "#GETTING_DATA"
+        .Spill => "#SPILL!"
+        .Calc => "#CALC!"
+        .Field => "#FIELD!"
+        .Blocked => "#BLOCKED!"
+        .Connect => "#CONNECT!"
+    }
+}
+
+/// Excel CVErr / XLOPER12 / OLE error integer codes.
+pub fn ExcelError.code(e: ExcelError) -> i32 {
+    match e {
+        .Null => 2000i32
+        .Div0 => 2007i32
+        .Value => 2015i32
+        .Ref => 2023i32
+        .Name => 2029i32
+        .Num => 2036i32
+        .NA => 2042i32
+        .GettingData => 2043i32
+        .Spill => 2045i32
+        .Connect => 2046i32
+        .Blocked => 2047i32
+        .Field => 2049i32
+        .Calc => 2050i32
+        .Busy => 2051i32
+    }
+}
+
+/// Excel ERROR.TYPE() numbers (1..=14; 0 for errors without a standard ERROR.TYPE).
+pub fn ExcelError.error_type_num(e: ExcelError) -> i32 {
+    match e {
+        .Null => 1i32
+        .Div0 => 2i32
+        .Value => 3i32
+        .Ref => 4i32
+        .Name => 5i32
+        .Num => 6i32
+        .NA => 7i32
+        .GettingData => 8i32
+        .Spill => 9i32
+        .Connect => 10i32
+        .Blocked => 11i32
+        .Field => 13i32
+        .Calc => 14i32
+        .Busy => 0i32
+    }
+}
+
+pub fn ExcelError.from_code(code: i32) -> Option<ExcelError> {
+    match code {
+        2000i32 => .Some(.Null)
+        2007i32 => .Some(.Div0)
+        2015i32 => .Some(.Value)
+        2023i32 => .Some(.Ref)
+        2029i32 => .Some(.Name)
+        2036i32 => .Some(.Num)
+        2042i32 => .Some(.NA)
+        2043i32 => .Some(.GettingData)
+        2045i32 => .Some(.Spill)
+        2046i32 => .Some(.Connect)
+        2047i32 => .Some(.Blocked)
+        2049i32 => .Some(.Field)
+        2050i32 => .Some(.Calc)
+        2051i32 => .Some(.Busy)
+        _ => .None
+    }
+}
+
+pub fn ExcelError.from_spelling(s: str) -> Option<ExcelError> {
+    let u = ascii_upper(s)
+    match u {
+        "#NULL!" => .Some(.Null)
+        "#DIV/0!" => .Some(.Div0)
+        "#VALUE!" => .Some(.Value)
+        "#REF!" => .Some(.Ref)
+        "#NAME?" => .Some(.Name)
+        "#NUM!" => .Some(.Num)
+        "#N/A" => .Some(.NA)
+        "#BUSY!" => .Some(.Busy)
+        "#GETTING_DATA" => .Some(.GettingData)
+        "#SPILL!" => .Some(.Spill)
+        "#CALC!" => .Some(.Calc)
+        "#FIELD!" => .Some(.Field)
+        "#BLOCKED!" => .Some(.Blocked)
+        "#CONNECT!" => .Some(.Connect)
+        _ => .None
+    }
+}
+
+/// Typed refusal returned whenever BloodCell does not model an Excel feature (Honesty Rule).
+/// Never silently coerced to #VALUE! or a fake answer.
+@derive(Eq, Show)
+pub struct NotModeled {
+    pub feature: str
+    pub detail: str
+}
+
+pub fn NotModeled.new(feature: str, detail: str) -> NotModeled {
+    NotModeled { feature: feature.clone(), detail: detail.clone() }
+}
+
+/// Refusal error for invalid arguments or Excel/resource policy limits.
+@derive(Eq, Show)
+pub enum CalcRefusal {
+    NotModeled { item: NotModeled }
+    LimitExceeded { what: str, limit: u64, requested: u64 }
+    BadArgument { detail: str }
+    CycleDetected
+    PolicyDenied { reason: str }
+}

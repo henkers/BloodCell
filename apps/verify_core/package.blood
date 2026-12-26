@@ -1,0 +1,16 @@
+/// `verify_core`: Pure-Blood verification harness comparing `calc_soft87`, `calc_func`,
+/// and `calc_fml` bit-for-bit against DnaCalc's `x87_excel_ground_truth.tsv`, `arm-batch`,
+/// and `intel-batch` oracle datasets.
+Package {
+    name: "verify_core"
+    src: "."
+    entry: "verify_core.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_soft87" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_func" }
+        Dep { name: "calc_fml" }
+    ]
+}

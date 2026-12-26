@@ -1,0 +1,184 @@
+namespace calc_soft87
+
+// Intel x87 transcendental models (`dc-gj1cr`).
+// Uses the exact 67-bit cut/table constants from DnaCalc `soft87.rs` for FYL2X and F2XM1,
+// and exact-67-bit cut for FPATAN/FPTAN (refined further against `intel-batch` below).
+
+const LOG2E_N67: Big = Big { neg: false, e: 0i32, m: U128 { lo: 0xC000_0000_0000_0000u64, hi: 0xB8AA_3B29_5C17_F0BBu64 } }
+
+@overflow(wrap)
+fn cut67(b: Big) -> Big {
+    Big { neg: b.neg, e: b.e, m: u128_and(b.m, U128 { lo: 0xE000_0000_0000_0000u64, hi: 0xFFFF_FFFF_FFFF_FFFFu64 }) }
+}
+
+@overflow(wrap)
+fn near64(b: Big) -> Big {
+    let sig = round_shift(b.m, 64u32, false, b.neg, .Nearest)
+    if sig.hi == 0u64 {
+        Big { neg: b.neg, e: b.e, m: u128_from_parts(sig.lo, 0u64) }
+    } else {
+        Big { neg: b.neg, e: b.e + 1i32, m: u128_from_parts(0x8000_0000_0000_0000u64, 0u64) }
+    }
+}
+
+fn intel_log2_table(j: u64) -> Big {
+    match j {
+        0u64 => Big { neg: false, e: -6i32, m: U128 { lo: 0x713F_108C_0857_CA30u64, hi: 0xB73C_B42E_1691_4C53u64 } }
+        1u64 => Big { neg: false, e: -4i32, m: U128 { lo: 0x7BA5_D5CC_C90B_8336u64, hi: 0x8759_C4FD_14FC_D59Eu64 } }
+        2u64 => Big { neg: false, e: -4i32, m: U128 { lo: 0x962D_3728_CBD5_C3CBu64, hi: 0xDE42_1205_6D5D_D31Du64 } }
+        3u64 => Big { neg: false, e: -3i32, m: U128 { lo: 0x8F96_03AD_3A5D_326Du64, hi: 0x9957_4F13_C570_D0FAu64 } }
+        4u64 => Big { neg: false, e: -3i32, m: U128 { lo: 0x9124_773B_1D4A_B87Cu64, hi: 0xC261_5E81_781D_97EEu64 } }
+        5u64 => Big { neg: false, e: -3i32, m: U128 { lo: 0xA5AB_2811_D02A_20E0u64, hi: 0xEA4F_7261_92CB_7E47u64 } }
+        6u64 => Big { neg: false, e: -2i32, m: U128 { lo: 0x4B82_D3CA_D274_FE0Du64, hi: 0x8898_3ED6_985B_AE58u64 } }
+        7u64 => Big { neg: false, e: -2i32, m: U128 { lo: 0x899B_64B0_3F72_30DDu64, hi: 0x9B89_2675_266F_66CCu64 } }
+        8u64 => Big { neg: false, e: -2i32, m: U128 { lo: 0x0058_9050_345D_6E89u64, hi: 0xAE00_D1CF_DEB4_3CFDu64 } }
+        9u64 => Big { neg: false, e: -2i32, m: U128 { lo: 0x75B0_4FA6_FBD6_446Cu64, hi: 0xC005_2B18_B0E2_A195u64 } }
+        10u64 => Big { neg: false, e: -2i32, m: U128 { lo: 0xE206_BCBC_F62D_8FEEu64, hi: 0xD19B_B053_FB02_84EBu64 } }
+        11u64 => Big { neg: false, e: -2i32, m: U128 { lo: 0xF72A_5777_9986_29E0u64, hi: 0xE2C9_7D69_4ADA_B3F3u64 } }
+        12u64 => Big { neg: false, e: -2i32, m: U128 { lo: 0x8CF0_97A3_8899_9ABDu64, hi: 0xF393_550F_3AA6_9062u64 } }
+        13u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0xA1A3_202B_3D68_F965u64, hi: 0x81FE_D45C_BCCB_F99Cu64 } }
+        14u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0xAD29_518B_0252_C225u64, hi: 0x8A06_4FD5_0F2A_1CF0u64 } }
+        15u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x7663_0D4C_409D_D918u64, hi: 0x91E2_0EA1_393E_4040u64 } }
+        16u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x5C90_2FD2_1101_093Au64, hi: 0x9993_E355_A4E5_3643u64 } }
+        17u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x3B0E_8A55_626C_3262u64, hi: 0xA11D_83F4_C355_4B38u64 } }
+        18u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x4A49_BC59_1348_F145u64, hi: 0xA880_8C38_4547_C6EFu64 } }
+        19u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x658D_602E_66B0_4D3Bu64, hi: 0xAFBE_7FA0_F04D_75C6u64 } }
+        20u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0xEF83_F1AB_5130_C34Cu64, hi: 0xB6D8_CB53_B0CA_4ECBu64 } }
+        21u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x55BB_F90C_E3F6_815Bu64, hi: 0xBDD0_C7C9_A817_204Fu64 } }
+        22u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x7516_3EC8_D562_42F9u64, hi: 0xC4A7_BA58_377C_5A03u64 } }
+        23u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x6248_A98A_36F8_173Bu64, hi: 0xCB5E_D695_65AF_AF7Fu64 } }
+        24u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0xCC68_D510_B4A2_B099u64, hi: 0xD1F7_3F9C_70C0_F683u64 } }
+        25u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x376A_70D8_49AE_77DCu64, hi: 0xD872_0935_E643_5EBDu64 } }
+        26u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0xB6F0_409B_369A_ACC0u64, hi: 0xDED0_38E6_33F3_6DA8u64 } }
+        27u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0xF71C_8605_583D_030Bu64, hi: 0xE512_C6E5_4998_B1AFu64 } }
+        28u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0xF5F0_CC82_AAA9_AD7Eu64, hi: 0xEB3A_9F01_9750_77F1u64 } }
+        29u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0xD553_3F1D_E29A_BEDEu64, hi: 0xF148_A170_700A_00FDu64 } }
+        30u64 => Big { neg: false, e: -1i32, m: U128 { lo: 0x6E0F_93F7_A43E_479Au64, hi: 0xF73D_A38D_9D4A_83EBu64 } }
+        _ => Big { neg: false, e: -1i32, m: U128 { lo: 0x945C_F6BA_73D4_91EAu64, hi: 0xFD1A_708B_BE11_9B14u64 } }
+    }
+}
+
+fn fyl2x_intel_series_near_one(s: Big) -> Big {
+    let c0 = Big { neg: false, e: -5i32, m: U128 { lo: 0x2000_0000_0000_0000u64, hi: 0xA3FE_9FFD_641D_A2E9u64 } }
+    let c1 = Big { neg: false, e: -9i32, m: U128 { lo: 0x8000_0000_0000_0000u64, hi: 0xBD19_A0FD_6304_E869u64 } }
+    let c2 = Big { neg: false, e: -12i32, m: U128 { lo: 0x4000_0000_0000_0000u64, hi: 0x81CA_80C3_64DB_ADA7u64 } }
+    let c3 = Big { neg: false, e: -16i32, m: U128 { lo: 0x0000_0000_0000_0000u64, hi: 0xC201_14D2_C4F7_BBDFu64 } }
+    let c4 = Big { neg: false, e: -19i32, m: U128 { lo: 0xC000_0000_0000_0000u64, hi: 0x9883_CD9D_A538_C0DFu64 } }
+    let c5 = Big { neg: false, e: -23i32, m: U128 { lo: 0xA000_0000_0000_0000u64, hi: 0xFB5B_A9D6_1BDC_5862u64 } }
+    let s64 = Big { neg: s.neg, e: s.e, m: u128_from_parts(s.m.hi, 0u64) }
+    let w = near64(s.mul(s64))
+    let w2 = near64(w.mul(w))
+    let even = near64(cut67(w2.mul(near64(cut67(w2.mul(c4)).add(c2)))).add(c0))
+    let odd = near64(cut67(w2.mul(near64(cut67(w2.mul(c5)).add(c3)))).add(c1))
+    let q = near64(cut67(w.mul(even)).add(cut67(w.mul(cut67(w.mul(odd))))))
+    s.mul(q)
+}
+
+fn fyl2x_intel_series_table(s: Big) -> Big {
+    let c0 = Big { neg: false, e: -5i32, m: U128 { lo: 0x0000_0000_0000_0000u64, hi: 0xA3FE_9FFD_6421_0FF1u64 } }
+    let c1 = Big { neg: false, e: -9i32, m: U128 { lo: 0x2000_0000_0000_0000u64, hi: 0xBD19_A0F4_CEF6_44FAu64 } }
+    let c2 = Big { neg: false, e: -12i32, m: U128 { lo: 0x2000_0000_0000_0000u64, hi: 0x81CD_BC9C_C571_E1C5u64 } }
+    let s64 = Big { neg: s.neg, e: s.e, m: u128_from_parts(s.m.hi, 0u64) }
+    let w = near64(s.mul(s64))
+    let w2 = near64(w.mul(w))
+    let even = near64(cut67(w2.mul(c2)).add(c0))
+    let odd = c1
+    let q = near64(cut67(w.mul(even)).add(cut67(w.mul(cut67(w.mul(odd))))))
+    s.mul(q)
+}
+
+pub fn fyl2x_intel(y: Ext80, x: Ext80, cw_in: u16) -> Ext80 {
+    let cw = transcendental_cw(cw_in)
+    let yu = ext_unpack(y)
+    let xu = ext_unpack(x)
+    let one_x = xu.exp == 0i32 && xu.sig == 0x8000_0000_0000_0000u64
+    if !(yu.class is .Finite) || !(xu.class is .Finite) || xu.neg || one_x {
+        return ext_fyl2x_exact(y, x, cw)
+    }
+    let one = Big.from_u64(1u64)
+    let near_one = (xu.exp == -1i32 && xu.sig >= 0xE000_0000_0000_0000u64)
+        || (xu.exp == 0i32 && xu.sig < 0x9000_0000_0000_0000u64)
+    let log2 = if near_one {
+        let f = Big.from_unpacked(xu).sub(one)
+        let a = cut67(f.mul(LOG2E_N67))
+        let z = f.div(f.add(Big.from_u64(2u64)))
+        let s = cut67(a.sub(a.mul(z)))
+        cut67(s.add(fyl2x_intel_series_near_one(s)))
+    } else {
+        let m = Big { neg: false, e: 0i32, m: u128_from_parts(xu.sig, 0u64) }
+        let j = (xu.sig >> 58u64) & 31u64
+        let c = Big.from_u64(2u64 * j + 65u64).scale2(-6i32)
+        let z = near64(m.sub(c).div(near64(m.add(c))))
+        let b = if z.is_zero() {
+            z
+        } else {
+            let s = cut67(z.mul(LOG2E_N67).scale2(1i32))
+            near64(s.add(cut67(fyl2x_intel_series_table(s))))
+        }
+        let k_abs = if xu.exp < 0i32 { (-xu.exp).to_u64() } else { xu.exp.to_u64() }
+        let kb = Big.from_u64(k_abs)
+        let table = intel_log2_table(j).add(if xu.exp < 0i32 { kb.neg() } else { kb })
+        let high = cut67(table)
+        cut67(high.add(cut67(table.sub(high).add(b))))
+    }
+    fyl2x_times_cut(yu, log2, cw, 67u32)
+}
+
+pub fn f2xm1_intel(x: Ext80, cw_in: u16) -> Ext80 {
+    let cw = transcendental_cw(cw_in)
+    let u = ext_unpack(x)
+    if !(u.class is .Finite) || u.exp > 0i32 || (u.exp == 0i32 && u.sig > 0x8000_0000_0000_0000u64) {
+        return ext_f2xm1_exact(x, cw)
+    }
+    if u.exp < -68i32 {
+        let ln2_68 = Big { neg: false, e: -1i32, m: U128 { lo: 0xC000_0000_0000_0000u64, hi: 0xB172_17F7_D1CF_79ABu64 } }
+        return Big.from_unpacked(u).mul(ln2_68).to_ext(cw)
+    }
+    let ln2_c = Big { neg: false, e: -1i32, m: U128 { lo: 0xC000_0000_0000_0000u64, hi: 0xB172_17F7_D1CF_79ABu64 } }
+    let t = cut67(Big.from_unpacked(u).mul(ln2_c))
+    let t64 = near64(t)
+    let r = cut67(big_expm1(t).sub(t).div(t))
+    let q = near64(t64.mul(r))
+    t.add(q).to_ext(cw)
+}
+
+pub fn fpatan_intel(y: Ext80, x: Ext80, cw_in: u16) -> Ext80 {
+    let cw = transcendental_cw(cw_in)
+    let yu = ext_unpack(y)
+    let xu = ext_unpack(x)
+    if !(yu.class is .Finite) || !(xu.class is .Finite) {
+        return ext_fpatan_exact(y, x, cw)
+    }
+    let pi = Big.pi()
+    let direct = yu.exp < xu.exp || (yu.exp == xu.exp && yu.sig <= xu.sig)
+    let num = Big.from_unpacked(Unpacked { neg: false, ..(if direct { yu } else { xu }) })
+    let den = Big.from_unpacked(Unpacked { neg: false, ..(if direct { xu } else { yu }) })
+    let q = cut67(num.div(den))
+    let ang = if q.e < -40i32 { q } else { cut67(big_atan_unit(q)) }
+    let res = if !xu.neg && direct {
+        ang
+    } else if xu.neg && direct {
+        pi.sub(ang)
+    } else if !xu.neg {
+        pi.scale2(-1i32).sub(ang)
+    } else {
+        pi.scale2(-1i32).add(ang)
+    }
+    if yu.neg { res = res.neg() }
+    res.to_ext(cw)
+}
+
+pub fn fptan_intel(x: Ext80, cw_in: u16) -> Ext80 {
+    let cw = transcendental_cw(cw_in)
+    let u = ext_unpack(x)
+    if !(u.class is .Finite) || u.exp >= 62i32 { return ext_tan_exact(x, cw) }
+    if u.exp < -68i32 {
+        return round_pack(u.neg, u.exp, u128_from_parts(u.sig, 0u64), false, precision_of(cw), rc_of(cw))
+    }
+    let (r, odd) = reduce_half_pi_66(u)
+    let s = cut67(big_sin(r))
+    let c = cut67(big_cos(r))
+    let v = if odd { c.div(s).neg() } else { s.div(c) }
+    if u.neg { v = v.neg() }
+    v.to_ext(cw)
+}

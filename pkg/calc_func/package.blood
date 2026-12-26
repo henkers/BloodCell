@@ -1,0 +1,14 @@
+/// `calc_func`: Excel worksheet function library built on `calc_value` and `calc_soft87`.
+/// Pure Blood (`caps: []`, zero unsafe, WASM32-clean).
+/// Uses Blood's official `regex` and `xml` packages for bounded REGEX* and XXE-safe FILTERXML.
+Package {
+    name: "calc_func"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_soft87" }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

@@ -1,0 +1,184 @@
+namespace calc_value
+
+/// A cell reference value inside formula evaluation (single area or multi-area union).
+@derive(Eq, Show)
+pub struct CalcRef {
+    pub areas: Vec<GridArea>
+}
+
+pub fn CalcRef.single(area: GridArea) -> CalcRef {
+    let areas: Vec<GridArea> = [area]
+    CalcRef { areas }
+}
+
+pub fn CalcRef.cell(k: CellKey) -> CalcRef {
+    CalcRef.single(GridArea.cell(k))
+}
+
+pub fn CalcRef.is_single_area(r: CalcRef) -> bool { r.areas.len() == 1u64 }
+
+pub fn CalcRef.first_area(r: CalcRef) -> Option<GridArea> {
+    if r.areas.len() == 0u64 { .None } else { .Some(r.areas[0u64]) }
+}
+
+/// Core worksheet value carrier. Arrays hold row-major cells with explicit checked `rows * cols`.
+/// `boxed` / `value_boxed` / `over_box` preserve Excel's exact array-in-cell semantics.
+@derive(Eq, Show)
+pub enum CellValue {
+    Empty
+    Number { v: f64 }
+    Text { s: str }
+    Bool { b: bool }
+    Error { e: ExcelError }
+    Array { arr: CalcArray }
+    Ref { r: CalcRef }
+    Missing
+    NotModeled { nm: NotModeled }
+}
+
+@derive(Eq, Show)
+pub struct CalcArray {
+    pub rows: u32
+    pub cols: u32
+    pub cells: Vec<CellValue>
+    pub boxed: bool
+    pub value_boxed: bool
+    pub over_box: bool
+}
+
+pub fn CalcArray.new(rows: u32, cols: u32, move cells: Vec<CellValue>) -> CalcArray fails { CalcRefusal } {
+    let count = rows.to_u64() * cols.to_u64()
+    if count > GENERATED_CELL_LIMIT {
+        fail CalcRefusal.LimitExceeded { what: "array_cells", limit: GENERATED_CELL_LIMIT, requested: count }
+    }
+    if cells.len() != count {
+        fail CalcRefusal.BadArgument { detail: "array cell count does not match rows * cols" }
+    }
+    CalcArray { rows, cols, cells, boxed: false, value_boxed: false, over_box: false }
+}
+
+pub fn CalcArray.scalar(move v: CellValue) -> CalcArray {
+    let cells: Vec<CellValue> = [move v]
+    CalcArray { rows: 1u32, cols: 1u32, cells, boxed: false, value_boxed: false, over_box: false }
+}
+
+pub fn CalcArray.len(a: CalcArray) -> u64 { a.cells.len() }
+
+pub fn CalcArray.get_view(a: CalcArray, r: u32, c: u32) -> Option<view CellValue> {
+    if r >= a.rows || c >= a.cols { return .None }
+    let idx = r.to_u64() * a.cols.to_u64() + c.to_u64()
+    a.cells.get_view(idx)
+}
+
+pub fn CalcArray.get_cloned(a: CalcArray, r: u32, c: u32) -> Option<CellValue> {
+    if r >= a.rows || c >= a.cols { return .None }
+    let idx = r.to_u64() * a.cols.to_u64() + c.to_u64()
+    a.cells.get_cloned(idx)
+}
+
+/// Constructors ensuring Excel invariants (no NaN/Inf in cells, normalized -0.0).
+pub fn val_num(x: f64) -> CellValue {
+    if x.is_finite() { .Number { v: normalize_zero(x) } } else { .Error { e: .Num } }
+}
+
+pub fn val_text(s: str) -> CellValue {
+    .Text { s: truncate_utf16(s, MAX_UTF16_UNITS) }
+}
+
+pub fn val_bool(b: bool) -> CellValue { .Bool { b } }
+pub fn val_err(e: ExcelError) -> CellValue { .Error { e } }
+pub fn val_empty() -> CellValue { .Empty }
+pub fn val_missing() -> CellValue { .Missing }
+pub fn val_nm(feature: str, detail: str) -> CellValue {
+    .NotModeled { nm: NotModeled.new(feature, detail) }
+}
+
+pub fn CellValue.is_error(v: CellValue) -> bool {
+    v is .Error { .. }
+}
+
+pub fn CellValue.is_empty(v: CellValue) -> bool {
+    v is .Empty
+}
+
+pub fn CellValue.is_blank_or_empty(v: CellValue) -> bool {
+    v is .Empty | .Missing
+}
+
+/// Excel's TYPE() code: 1=number, 2=text, 4=bool, 16=error, 64=array.
+pub fn CellValue.excel_type(v: CellValue) -> i32 {
+    match v {
+        .Empty | .Number { .. } | .Missing => 1i32
+        .Text { .. } => 2i32
+        .Bool { .. } => 4i32
+        .Error { .. } => 16i32
+        .Array { .. } => 64i32
+        .Ref { .. } => 64i32
+        .NotModeled { .. } => 16i32
+    }
+}
+
+/// Excel's value comparison order rank: Number < Text < Bool (FALSE < TRUE).
+/// Errors propagate rather than compare; Empty coerces based on partner.
+pub fn excel_compare(a: CellValue, b: CellValue) -> Result<Ordering, ExcelError> {
+    match (a, b) {
+        (.Error { e }, _) => .Err(e)
+        (_, .Error { e }) => .Err(e)
+        (.Empty, .Empty) => .Ok(.Equal)
+        (.Empty, .Number { v }) => .Ok(cmp_f64(0.0, v))
+        (.Number { v }, .Empty) => .Ok(cmp_f64(v, 0.0))
+        (.Empty, .Text { s }) => .Ok(if s.is_empty() { .Equal } else { .Less })
+        (.Text { s }, .Empty) => .Ok(if s.is_empty() { .Equal } else { .Greater })
+        (.Empty, .Bool { b: bv }) => .Ok(if !bv { .Equal } else { .Less })
+        (.Bool { b: bv }, .Empty) => .Ok(if !bv { .Equal } else { .Greater })
+        (.Number { v: x }, .Number { v: y }) => .Ok(cmp_f64(x, y))
+        (.Text { s: x }, .Text { s: y }) => .Ok(excel_cmp_ci(x, y))
+        (.Bool { b: x }, .Bool { b: y }) => .Ok(if x == y { .Equal } else if !x { .Less } else { .Greater })
+        (.Number { .. }, .Text { .. }) => .Ok(.Less)
+        (.Text { .. }, .Number { .. }) => .Ok(.Greater)
+        (.Number { .. }, .Bool { .. }) => .Ok(.Less)
+        (.Bool { .. }, .Number { .. }) => .Ok(.Greater)
+        (.Text { .. }, .Bool { .. }) => .Ok(.Less)
+        (.Bool { .. }, .Text { .. }) => .Ok(.Greater)
+        _ => .Err(.Value)
+    }
+}
+
+pub fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Converts a scalar CellValue to its canonical string representation for display / concat.
+pub fn CellValue.to_display_str(v: CellValue) -> str {
+    match v {
+        .Empty | .Missing => ""
+        .Number { v: n } => format_excel_number(n)
+        .Text { s } => s.clone()
+        .Bool { b } => if b { "TRUE" } else { "FALSE" }
+        .Error { e } => e.spelling()
+        .Array { arr } => {
+            if arr.cells.len() > 0u64 { arr.cells[0u64].to_display_str() } else { "" }
+        }
+        .Ref { .. } => "#REF!"
+        .NotModeled { nm } => "NOT_MODELED(${nm.feature})"
+    }
+}
+
+/// Concise Excel General number formatting (up to 15 significant digits, no trailing zeros).
+pub fn format_excel_number(x: f64) -> str {
+    if !x.is_finite() { return "#NUM!" }
+    if x == 0.0 { return "0" }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    // Exact fast path for safe integers within 15 digits
+    if ax == ax.trunc() && ax < 1.0e15 {
+        let iv = ax.to_u64()
+        let out = std.bytes.Bytes.with_capacity(20u64)
+        if neg { out.push_byte(45u8) }
+        out.push_u64(iv)
+        return (try out.to_str()).ok() ?? "0"
+    }
+    // Scientific for very large or very small magnitudes
+    let s = "${x}"
+    s
+}

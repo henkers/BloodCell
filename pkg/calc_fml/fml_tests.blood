@@ -1,0 +1,80 @@
+namespace calc_fml
+
+test "precedence, LET/LAMBDA/MAP/REDUCE/SCAN/BYROW/MAKEARRAY" {
+    let h = EvalHost.new()
+    // Excel precedence: unary '-' binds tighter than '^', and '^' is left-associative
+    let p1 = eval_formula(mut h, "=-2^2")
+    if p1 is .Number { v } { assert v == 4.0 } else { assert false }
+    let p2 = eval_formula(mut h, "=2^3^2")
+    if p2 is .Number { v } { assert v == 64.0 } else { assert false }
+    // LET + LAMBDA
+    let lt = eval_formula(mut h, "=LET(x, 10, f, LAMBDA(y, y + x), f(32))")
+    if lt is .Number { v } { assert v == 42.0 } else { assert false }
+    // MAP + REDUCE
+    let rd = eval_formula(mut h, "=REDUCE(0, MAP({1,2,3}, LAMBDA(x, x*x)), LAMBDA(a,b, a+b))")
+    if rd is .Number { v } { assert v == 14.0 } else { assert false }
+    // MAKEARRAY + C-20 guard
+    let ma = eval_formula(mut h, "=MAKEARRAY(2, 3, LAMBDA(r,c, r*10+c))")
+    if ma is .Array { arr } {
+        assert arr.rows == 2u32 && arr.cols == 3u32
+        if arr.cells[5u64] is .Number { v } { assert v == 23.0 } else { assert false }
+    } else { assert false }
+    let ma_big = eval_formula(mut h, "=MAKEARRAY(100000, 1000, LAMBDA(r,c, 1))")
+    assert ma_big is .Error { e: .Calc }
+}
+
+test "review C-18 whole-sheet guard, sparse SUM(A:A), OFFSET, INDIRECT, and D*" {
+    let h = EvalHost.new()
+    // Review C-18: =A:XFD must reject BEFORE materializing 17B cells!
+    let huge = eval_formula(mut h, "=A:XFD")
+    assert huge is .Error { e: .Calc }
+    // Sparse whole-column aggregate SUM(A:A) clips to used bounds
+    h.set_cell(0u32, 1u32, 1u32, calc_value.val_num(10.0))
+    h.set_cell(0u32, 50000u32, 1u32, calc_value.val_num(32.0))
+    let sa = eval_formula(mut h, "=SUM(A:A)")
+    if sa is .Number { v } { assert v == 42.0 } else { assert false }
+    // OFFSET + INDIRECT
+    let off = eval_formula(mut h, "=OFFSET(A1, 49999, 0)")
+    if off is .Number { v } { assert v == 32.0 } else { assert false }
+    let ind = eval_formula(mut h, "=INDIRECT(\"A1\")")
+    if ind is .Number { v } { assert v == 10.0 } else { assert false }
+    // DSUM / DGET
+    let h2 = EvalHost.new()
+    h2.set_cell(0u32, 1u32, 1u32, calc_value.val_text("Kind"))
+    h2.set_cell(0u32, 1u32, 2u32, calc_value.val_text("Amt"))
+    h2.set_cell(0u32, 2u32, 1u32, calc_value.val_text("A"))
+    h2.set_cell(0u32, 2u32, 2u32, calc_value.val_num(10.0))
+    h2.set_cell(0u32, 3u32, 1u32, calc_value.val_text("B"))
+    h2.set_cell(0u32, 3u32, 2u32, calc_value.val_num(25.0))
+    h2.set_cell(0u32, 4u32, 1u32, calc_value.val_text("A"))
+    h2.set_cell(0u32, 4u32, 2u32, calc_value.val_num(15.0))
+    h2.set_cell(0u32, 1u32, 4u32, calc_value.val_text("Kind"))
+    h2.set_cell(0u32, 2u32, 4u32, calc_value.val_text("A"))
+    let ds = eval_formula(mut h2, "=DSUM(A1:B4, \"Amt\", D1:D2)")
+    if ds is .Number { v } { assert v == 25.0 } else { assert false }
+}
+
+test "formula explorer: steps, F9 part, reads, complete, call_at, format_shown" {
+    let h = EvalHost.new()
+    h.set_cell(0u32, 1u32, 1u32, calc_value.val_num(5.0))
+    h.set_cell(0u32, 2u32, 1u32, calc_value.val_num(7.0))
+    let f = "=IF(A1>0, A1+A2, 1/0)"
+    let steps = formula_steps(mut h, f)
+    assert steps.len() >= 4u64
+    let saw_missing = false
+    for st in steps { if st.value is .Missing { saw_missing = true } }
+    assert saw_missing
+    let part = formula_part(mut h, f, 10u64, 5u64) // "A1+A2"
+    if part is .Number { v } { assert v == 12.0 } else { assert false }
+    let reads = formula_reads(mut h, "=SUM(A1:A2)")
+    assert reads.len() == 1u64
+    assert reads[0u64] == "Sheet1!A1:A2"
+    let comps = complete(h, "=XLO", 4u64)
+    assert comps.len() >= 1u64
+    let tip = call_at("=SUM(A1, A2", 10u64)
+    if tip is .Some(ct) {
+        assert ct.name == "SUM" && ct.arg_index == 1u32
+    } else { assert false }
+    assert format_shown(calc_value.val_num(0.1234), "0.00%", .System1900) == "12.34%"
+    assert format_shown(calc_value.val_num(46023.0), "d mmm yyyy", .System1900) == "1 Jan 2026"
+}

@@ -1,0 +1,19 @@
+/// `calc_doc`: Pure-Blood document codecs (`caps: []`, zero unsafe, WASM32-clean):
+/// - Bounded `.xlsx`/`.xlsm` reader & deterministic writer over Blood's `pkg/zip` & XXE-safe `pkg/xml`
+/// - Bounded `.xlsb` BIFF12 reader (uniform `vbaProject.bin` detection fixing Review C-01)
+/// - Bounded `.xls` BIFF8 reader over single shared MS-CFB + MS-OVBA codec (`cfb.blood`)
+/// - RFC 4180 CSV/TSV reader & writer
+/// - Review C-15 (`spinCount`), C-16 (`<xdr:row>`), and FAT-cycle guards enforced before allocation.
+Package {
+    name: "calc_doc"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_security" }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

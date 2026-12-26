@@ -1,0 +1,649 @@
+namespace calc_engine
+
+// Sparse workbook calculation engine:
+// - Collision-free 64-bit packed cell keys across 1,048,576 x 16,384 cells
+// - Exact point edges + compact range edges (fast O(1) memory on =SUM(A:A) / large ranges)
+// - Dynamic array spill registry with #SPILL! detection and A1# support
+// - Incremental topological wave recalculation (single-threaded caps:[] + parallel std.tasks)
+// - Review PR-4A iterative convergence fix (NaN/Inf/error never count as converged)
+// - Review C-19 & PR-4A DataTable bounds (cell_count <= GENERATED_CELL_LIMIT, depth <= 8)
+
+pub const DATA_TABLE_DEPTH_LIMIT: u32 = 8u32
+const INLINE_RANGE_EDGE_LIMIT: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub struct RangeDep {
+    pub owner: u64
+    pub area: calc_value.GridArea
+}
+
+@derive(Copy, Eq, Show)
+pub struct DataTableDef {
+    pub target: calc_value.GridArea
+    pub row_input: Option<calc_value.CellKey>
+    pub col_input: Option<calc_value.CellKey>
+}
+
+pub struct WorkbookEngine {
+    pub host: calc_fml.EvalHost
+    pub asts: Map<u64, calc_syntax.FormulaAst>
+    pub deps: Map<u64, Vec<u64>>
+    pub rev_deps: Map<u64, Vec<u64>>
+    pub range_deps: Vec<RangeDep>
+    pub volatile_cells: Vec<u64>
+    pub dirty: Vec<u64>
+    pub spill_members: Map<u64, u64>
+    pub cycle_cells: Vec<u64>
+    pub iterative_calc: bool
+    pub max_iterations: u32
+    pub max_change: f64
+    pub table_depth: u32
+    pub recalc_count: u64
+}
+
+pub fn WorkbookEngine.new() -> WorkbookEngine {
+    WorkbookEngine {
+        host: calc_fml.EvalHost.new(),
+        asts: Map.new<u64, calc_syntax.FormulaAst>(),
+        deps: Map.new<u64, Vec<u64>>(),
+        rev_deps: Map.new<u64, Vec<u64>>(),
+        range_deps: [],
+        volatile_cells: [],
+        dirty: [],
+        spill_members: Map.new<u64, u64>(),
+        cycle_cells: [],
+        iterative_calc: false,
+        max_iterations: 100u32,
+        max_change: 0.001,
+        table_depth: 0u32,
+        recalc_count: 0u64,
+    }
+}
+
+pub fn WorkbookEngine.ensure_sheet(mut eng: WorkbookEngine, name: str) -> u32 {
+    eng.host.ensure_sheet(name)
+}
+
+pub fn WorkbookEngine.set_name(mut eng: WorkbookEngine, name: str, formula_text: str) {
+    eng.host.set_name(name, formula_text)
+    // Mark all formula cells dirty because a defined name may affect any formula.
+    for key in eng.host.formulas.keys() {
+        push_unique_u64(mut eng.dirty, key)
+    }
+}
+
+pub fn WorkbookEngine.get_value(eng: WorkbookEngine, sheet: u32, row: u32, col: u32) -> calc_value.CellValue {
+    eng.host.get_cell(sheet, row, col)
+}
+
+pub fn WorkbookEngine.get_formula(eng: WorkbookEngine, sheet: u32, row: u32, col: u32) -> Option<str> {
+    let key = calc_fml.pack_cell_key(sheet, row, col)
+    eng.host.formulas.get_cloned(key)
+}
+
+pub fn WorkbookEngine.set_value(mut eng: WorkbookEngine, sheet: u32, row: u32, col: u32, move val: calc_value.CellValue) {
+    let key = calc_fml.pack_cell_key(sheet, row, col)
+    // Overwriting a formula cell detaches its formula & spill
+    if eng.host.formulas.contains(key) {
+        clear_formula_edges(mut eng, key)
+        clear_spill(mut eng, key)
+        let _ = eng.host.formulas.remove(key)
+        let _ = eng.asts.remove(key)
+    }
+    eng.host.set_cell(sheet, row, col, move val)
+    // If writing inside an existing spill, detach ownership (if non-empty) and dirty the spill origin!
+    if eng.spill_members.get_cloned(key) is .Some(origin) {
+        if !eng.host.get_cell(sheet, row, col).is_empty() {
+            let _ = eng.spill_members.remove(key)
+        }
+        push_unique_u64(mut eng.dirty, origin)
+    }
+    mark_dependents_dirty(mut eng, key)
+}
+
+pub fn WorkbookEngine.set_formula(mut eng: WorkbookEngine, sheet: u32, row: u32, col: u32, formula_text: str) {
+    let key = calc_fml.pack_cell_key(sheet, row, col)
+    clear_formula_edges(mut eng, key)
+    clear_spill(mut eng, key)
+    let f = if formula_text.starts_with("=") { formula_text.clone() } else { "=${formula_text}" }
+    let ast = calc_syntax.parse_formula(f)
+    let is_vol = ast_has_volatile(ast)
+    eng.host.formulas.insert(key, f)
+    // Ensure bounds include this formula cell even before recalc
+    eng.host.set_cell(sheet, row, col, .Empty)
+    extract_deps(mut eng, key, sheet, ast)
+    eng.asts.insert(key, ast)
+    if is_vol { push_unique_u64(mut eng.volatile_cells, key) }
+    push_unique_u64(mut eng.dirty, key)
+    mark_dependents_dirty(mut eng, key)
+}
+
+fn push_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for x in xs { if x == v { return } }
+    xs.push(v)
+}
+
+fn remove_u64(mut xs: Vec<u64>, v: u64) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            let last = xs.pop() catch { _ => v }
+            if i < xs.len() { xs[i] = last }
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn clear_formula_edges(mut eng: WorkbookEngine, owner: u64) {
+    if eng.deps.get_cloned(owner) is .Some(old_deps) {
+        for d in old_deps {
+            if eng.rev_deps.get_cloned(d) is .Some(rlist) {
+                remove_u64(mut rlist, owner)
+                eng.rev_deps.insert(d, rlist)
+            }
+        }
+        let _ = eng.deps.remove(owner)
+    }
+    let kept: Vec<RangeDep> = []
+    for rd in eng.range_deps {
+        if rd.owner != owner { kept.push(rd) }
+    }
+    eng.range_deps = kept
+    remove_u64(mut eng.volatile_cells, owner)
+}
+
+fn clear_spill(mut eng: WorkbookEngine, origin: u64) {
+    if eng.host.spill_areas.remove(origin) is .Some(area) {
+        let sh = area.sheet().id
+        for r in area.top()..(area.bottom() + 1u32) {
+            for c in area.left()..(area.right() + 1u32) {
+                let mk = calc_fml.pack_cell_key(sh, r, c)
+                if mk != origin {
+                    if eng.spill_members.get_cloned(mk) is .Some(o) && o == origin {
+                        let _ = eng.spill_members.remove(mk)
+                        let _ = eng.host.cells.remove(mk)
+                        mark_dependents_dirty(mut eng, mk)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add_point_dep(mut eng: WorkbookEngine, owner: u64, prec: u64) {
+    let dlist = if eng.deps.get_cloned(owner) is .Some(xs) { xs } else { [] }
+    push_unique_u64(mut dlist, prec)
+    eng.deps.insert(owner, dlist)
+    let rlist = if eng.rev_deps.get_cloned(prec) is .Some(xs) { xs } else { [] }
+    push_unique_u64(mut rlist, owner)
+    eng.rev_deps.insert(prec, rlist)
+}
+
+fn add_area_dep(mut eng: WorkbookEngine, owner: u64, area: calc_value.GridArea) {
+    let cnt = area.cell_count()
+    if cnt <= INLINE_RANGE_EDGE_LIMIT {
+        let sh = area.sheet().id
+        for r in area.top()..(area.bottom() + 1u32) {
+            for c in area.left()..(area.right() + 1u32) {
+                add_point_dep(mut eng, owner, calc_fml.pack_cell_key(sh, r, c))
+            }
+        }
+    } else {
+        eng.range_deps.push(RangeDep { owner, area })
+    }
+}
+
+fn ast_has_volatile(ast: calc_syntax.FormulaAst) -> bool {
+    for n in ast.nodes {
+        if n.kind is .Call { name, .. } {
+            if calc_func.is_volatile(name) { return true }
+        }
+    }
+    false
+}
+
+fn extract_deps(mut eng: WorkbookEngine, owner: u64, default_sheet: u32, ast: calc_syntax.FormulaAst) {
+    for n in ast.nodes {
+        match n.kind {
+            .CellRef { sheet, row, col, .. } => {
+                let sh = if sheet.is_empty() { default_sheet } else { eng.host.find_sheet(sheet) ?? default_sheet }
+                add_point_dep(mut eng, owner, calc_fml.pack_cell_key(sh, row, col))
+            }
+            .WholeCol { sheet, col, .. } => {
+                let sh = if sheet.is_empty() { default_sheet } else { eng.host.find_sheet(sheet) ?? default_sheet }
+                if (try calc_value.GridArea.from_bounds(calc_value.SheetId.new(sh), 1u32, col, calc_value.MAX_ROWS, col)).ok() is .Some(a) {
+                    add_area_dep(mut eng, owner, a)
+                }
+            }
+            .WholeRow { sheet, row, .. } => {
+                let sh = if sheet.is_empty() { default_sheet } else { eng.host.find_sheet(sheet) ?? default_sheet }
+                if (try calc_value.GridArea.from_bounds(calc_value.SheetId.new(sh), row, 1u32, row, calc_value.MAX_COLUMNS)).ok() is .Some(a) {
+                    add_area_dep(mut eng, owner, a)
+                }
+            }
+            .Binary { op: .Range, lhs, rhs } => {
+                let lnode = ast.nodes[lhs.to_u64()]
+                let rnode = ast.nodes[rhs.to_u64()]
+                if lnode.kind is .CellRef { sheet: ls, row: r1, col: c1, .. } && rnode.kind is .CellRef { row: r2, col: c2, .. } {
+                    let sh = if ls.is_empty() { default_sheet } else { eng.host.find_sheet(ls) ?? default_sheet }
+                    let t = if r1 < r2 { r1 } else { r2 }
+                    let b = if r1 > r2 { r1 } else { r2 }
+                    let l = if c1 < c2 { c1 } else { c2 }
+                    let rt = if c1 > c2 { c1 } else { c2 }
+                    if (try calc_value.GridArea.from_bounds(calc_value.SheetId.new(sh), t, l, b, rt)).ok() is .Some(a) {
+                        add_area_dep(mut eng, owner, a)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mark_dependents_dirty(mut eng: WorkbookEngine, changed: u64) {
+    let queue: Vec<u64> = [changed]
+    let head: u64 = 0u64
+    let visited = Set.new<u64>()
+    visited.insert(changed)
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        if eng.rev_deps.get_cloned(cur) is .Some(rlist) {
+            for dep in rlist {
+                if !visited.contains(dep) {
+                    visited.insert(dep)
+                    push_unique_u64(mut eng.dirty, dep)
+                    queue.push(dep)
+                }
+            }
+        }
+        // Check range dependencies
+        let (sh, r, c) = calc_fml.unpack_cell_key(cur)
+        if (try calc_value.CellKey.new(calc_value.SheetId.new(sh), r, c)).ok() is .Some(ck) {
+            for rd in eng.range_deps {
+                if rd.area.contains(ck) && !visited.contains(rd.owner) {
+                    visited.insert(rd.owner)
+                    push_unique_u64(mut eng.dirty, rd.owner)
+                    queue.push(rd.owner)
+                }
+            }
+        }
+    }
+}
+
+fn dirty_precedents(eng: WorkbookEngine, key: u64, dirty_set: Set<u64>, pending: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if eng.deps.get_cloned(key) is .Some(dlist) {
+        for p in dlist {
+            if dirty_set.contains(p) { push_unique_u64(mut out, p) }
+        }
+    }
+    // Check range deps owned by `key` against dirty cells
+    for rd in eng.range_deps {
+        if rd.owner == key {
+            for dk in pending {
+                if dk == key { continue }
+                let (sh, r, c) = calc_fml.unpack_cell_key(dk)
+                if (try calc_value.CellKey.new(calc_value.SheetId.new(sh), r, c)).ok() is .Some(ck) {
+                    if rd.area.contains(ck) { push_unique_u64(mut out, dk) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Evaluates one dirty formula cell and writes back either a scalar or a checked dynamic spill.
+fn commit_cell_result(mut eng: WorkbookEngine, key: u64, move val: calc_value.CellValue) {
+    let (sh, row, col) = calc_fml.unpack_cell_key(key)
+    clear_spill(mut eng, key)
+    match val {
+        .Array { arr } => {
+            if arr.rows == 1u32 && arr.cols == 1u32 && arr.cells.len() == 1u64 {
+                eng.host.set_cell(sh, row, col, arr.cells[0u64].clone())
+                return
+            }
+            let end_r = row.to_u64() + arr.rows.to_u64() - 1u64
+            let end_c = col.to_u64() + arr.cols.to_u64() - 1u64
+            if end_r > calc_value.MAX_ROWS.to_u64() || end_c > calc_value.MAX_COLUMNS.to_u64() {
+                eng.host.set_cell(sh, row, col, .Error { e: .Spill })
+                return
+            }
+            // Check for spill collisions BEFORE writing any cell!
+            for dr in 0u32..arr.rows {
+                for dc in 0u32..arr.cols {
+                    if dr == 0u32 && dc == 0u32 { continue }
+                    let tk = calc_fml.pack_cell_key(sh, row + dr, col + dc)
+                    let existing = eng.host.cells.get_cloned(tk)
+                    let blocked = (existing is .Some(ev) && !ev.is_empty())
+                        || eng.host.formulas.contains(tk)
+                        || eng.spill_members.contains(tk)
+                    if blocked {
+                        eng.host.set_cell(sh, row, col, .Error { e: .Spill })
+                        return
+                    }
+                }
+            }
+            let area = (try calc_value.GridArea.from_bounds(
+                calc_value.SheetId.new(sh), row, col, end_r.to_u32(), end_c.to_u32()
+            )).ok() ?? {
+                eng.host.set_cell(sh, row, col, .Error { e: .Spill })
+                return
+            }
+            for dr in 0u32..arr.rows {
+                for dc in 0u32..arr.cols {
+                    let tk = calc_fml.pack_cell_key(sh, row + dr, col + dc)
+                    let cv = arr.get_cloned(dr, dc) ?? .Empty
+                    eng.host.set_cell(sh, row + dr, col + dc, move cv)
+                    if dr != 0u32 || dc != 0u32 {
+                        eng.spill_members.insert(tk, key)
+                    }
+                    mark_dependents_dirty(mut eng, tk)
+                }
+            }
+            eng.host.spill_areas.insert(key, area)
+        }
+        other => {
+            eng.host.set_cell(sh, row, col, move other)
+        }
+    }
+}
+
+fn eval_single_key(mut eng: WorkbookEngine, key: u64) -> calc_value.CellValue {
+    let (sh, row, col) = calc_fml.unpack_cell_key(key)
+    let .Some(ast) = eng.asts.get_cloned(key) else { return .Empty }
+    let prev_anchor = eng.host.anchor
+    eng.host.anchor = (try calc_value.CellKey.new(calc_value.SheetId.new(sh), row, col)).ok() ?? prev_anchor
+    let res = calc_fml.eval_ast(mut eng.host, ast)
+    eng.host.anchor = prev_anchor
+    res
+}
+
+fn build_waves(eng: WorkbookEngine, pending: [u64]) -> (Vec<Vec<u64>>, Vec<u64>) {
+    let dirty_set = Set.new<u64>()
+    for k in pending { dirty_set.insert(k) }
+    let indeg = Map.new<u64, u32>()
+    let cur_wave: Vec<u64> = []
+    for k in pending {
+        let precs = dirty_precedents(eng, k, dirty_set, pending)
+        let d = precs.len().to_u32()
+        indeg.insert(k, d)
+        if d == 0u32 { cur_wave.push(k) }
+    }
+    let waves: Vec<Vec<u64>> = []
+    let placed = Set.new<u64>()
+    while cur_wave.len() > 0u64 {
+        let next_wave: Vec<u64> = []
+        for k in cur_wave {
+            placed.insert(k)
+            if eng.rev_deps.get_cloned(k) is .Some(rlist) {
+                for dep in rlist {
+                    if dirty_set.contains(dep) && !placed.contains(dep) {
+                        let nd = (indeg.get_cloned(dep) ?? 1u32) - 1u32
+                        indeg.insert(dep, nd)
+                        if nd == 0u32 { push_unique_u64(mut next_wave, dep) }
+                    }
+                }
+            }
+            let (sh, r, c) = calc_fml.unpack_cell_key(k)
+            if (try calc_value.CellKey.new(calc_value.SheetId.new(sh), r, c)).ok() is .Some(ck) {
+                for rd in eng.range_deps {
+                    if rd.area.contains(ck) && dirty_set.contains(rd.owner) && !placed.contains(rd.owner) {
+                        let nd = (indeg.get_cloned(rd.owner) ?? 1u32) - 1u32
+                        indeg.insert(rd.owner, nd)
+                        if nd == 0u32 { push_unique_u64(mut next_wave, rd.owner) }
+                    }
+                }
+            }
+        }
+        waves.push(cur_wave)
+        cur_wave = next_wave
+    }
+    let cycles: Vec<u64> = []
+    for k in pending {
+        if !placed.contains(k) { cycles.push(k) }
+    }
+    (waves, cycles)
+}
+
+/// Review PR-4A iterative convergence check: non-finite / error values NEVER count as converged!
+fn cell_converged(old_v: calc_value.CellValue, new_v: calc_value.CellValue, max_change: f64) -> bool {
+    match (old_v, new_v) {
+        (.Number { v: a }, .Number { v: b }) => {
+            a.is_finite() && b.is_finite() && (b - a).abs() <= max_change
+        }
+        (.Empty, .Number { v: b }) => b.is_finite() && b.abs() <= max_change
+        (.Bool { b: a }, .Bool { b: b }) => a == b
+        (.Text { s: a }, .Text { s: b }) => a == b
+        _ => false
+    }
+}
+
+fn eval_cycles(mut eng: WorkbookEngine, cycles: [u64]) {
+    eng.cycle_cells = []
+    for k in cycles { eng.cycle_cells.push(k) }
+    if !eng.iterative_calc {
+        for k in cycles {
+            let (sh, r, c) = calc_fml.unpack_cell_key(k)
+            clear_spill(mut eng, k)
+            eng.host.set_cell(sh, r, c, .Error { e: .Value })
+        }
+        return
+    }
+    let iter: u32 = 0u32
+    while iter < eng.max_iterations {
+        iter += 1u32
+        let all_converged = true
+        for k in cycles {
+            let (sh, r, c) = calc_fml.unpack_cell_key(k)
+            let prev = eng.host.get_cell(sh, r, c)
+            let next = eval_single_key(mut eng, k)
+            if !cell_converged(prev, next, eng.max_change) {
+                all_converged = false
+            }
+            commit_cell_result(mut eng, k, move next)
+        }
+        if all_converged { break }
+    }
+}
+
+/// Single-threaded incremental dirty-only topological recalculation (`caps: []`, WASM32-clean).
+pub fn recalc(mut eng: WorkbookEngine) {
+    for vk in eng.volatile_cells {
+        push_unique_u64(mut eng.dirty, vk)
+    }
+    if eng.dirty.len() == 0u64 { return }
+    let pending = eng.dirty.clone()
+    eng.dirty.clear()
+    let (waves, cycles) = build_waves(eng, pending.view_of())
+    for wave in waves {
+        for k in wave {
+            let v = eval_single_key(mut eng, k)
+            commit_cell_result(mut eng, k, move v)
+        }
+    }
+    if cycles.len() > 0u64 {
+        eval_cycles(mut eng, cycles.view_of())
+    } else {
+        eng.cycle_cells.clear()
+    }
+    eng.recalc_count += 1u64
+}
+
+/// Portable wave job snapshot for parallel recalculation via `std.tasks.par_map`.
+pub struct WaveJob {
+    pub key: u64
+    pub formula: str
+    pub sheet: u32
+    pub row: u32
+    pub col: u32
+    pub mode: calc_value.NumericMode
+    pub date_sys: calc_value.DateSystem
+    pub today_serial: i64
+    pub dep_keys: Vec<u64>
+    pub dep_vals: Vec<calc_value.CellValue>
+    pub sheet_names: Vec<str>
+}
+
+pub struct WaveResult {
+    pub key: u64
+    pub value: calc_value.CellValue
+}
+
+fn run_wave_job(job: WaveJob) -> WaveResult {
+    let h = calc_fml.EvalHost.new()
+    h.sheets = job.sheet_names.clone()
+    h.bounds = []
+    for _ in 0u64..h.sheets.len() { h.bounds.push(calc_fml.SheetBounds.empty()) }
+    for i in 0u64..job.dep_keys.len() {
+        let (sh, r, c) = calc_fml.unpack_cell_key(job.dep_keys[i])
+        h.set_cell(sh, r, c, job.dep_vals[i].clone())
+    }
+    h.env.mode = job.mode
+    h.env.date_sys = job.date_sys
+    h.env.today_serial = job.today_serial
+    h.anchor = (try calc_value.CellKey.new(calc_value.SheetId.new(job.sheet), job.row, job.col)).ok() ?? h.anchor
+    let v = calc_fml.eval_formula(mut h, job.formula)
+    WaveResult { key: job.key, value: v }
+}
+
+/// Parallel wave recalculation using `std.tasks.par_map` (falls back inline for waves < 4 cells or
+/// cells with defined names/range deps/UDF callbacks, keeping results bit-identical to `recalc`).
+pub fn recalc_parallel(mut eng: WorkbookEngine) needs { std.tasks.Tasks } {
+    for vk in eng.volatile_cells {
+        push_unique_u64(mut eng.dirty, vk)
+    }
+    if eng.dirty.len() == 0u64 { return }
+    let pending = eng.dirty.clone()
+    eng.dirty.clear()
+    let (waves, cycles) = build_waves(eng, pending.view_of())
+    let has_names = eng.host.names.len() > 0u64
+    let has_udfs = eng.host.udf_cb is .Some(_)
+    for wave in waves {
+        if wave.len() < 4u64 || has_names || has_udfs {
+            for k in wave {
+                let v = eval_single_key(mut eng, k)
+                commit_cell_result(mut eng, k, move v)
+            }
+        } else {
+            let jobs: Vec<WaveJob> = Vec.with_capacity<WaveJob>(wave.len())
+            let serial_keys: Vec<u64> = []
+            for k in wave {
+                let uses_range = false
+                for rd in eng.range_deps { if rd.owner == k { uses_range = true; break } }
+                if uses_range {
+                    serial_keys.push(k)
+                    continue
+                }
+                let (sh, r, c) = calc_fml.unpack_cell_key(k)
+                let f = eng.host.formulas.get_cloned(k) ?? ""
+                let dep_keys = eng.deps.get_cloned(k) ?? []
+                let dep_vals: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(dep_keys.len())
+                for dk in dep_keys {
+                    let (ds, dr, dc) = calc_fml.unpack_cell_key(dk)
+                    dep_vals.push(eng.host.get_cell(ds, dr, dc))
+                }
+                jobs.push(WaveJob {
+                    key: k,
+                    formula: f,
+                    sheet: sh,
+                    row: r,
+                    col: c,
+                    mode: eng.host.env.mode,
+                    date_sys: eng.host.env.date_sys,
+                    today_serial: eng.host.env.today_serial,
+                    dep_keys,
+                    dep_vals,
+                    sheet_names: eng.host.sheets.clone(),
+                })
+            }
+            if jobs.len() > 0u64 {
+                let results = std.tasks.par_map(jobs.view_of(), run_wave_job)
+                for res in results {
+                    commit_cell_result(mut eng, res.key, res.value.clone())
+                }
+            }
+            for k in serial_keys {
+                let v = eval_single_key(mut eng, k)
+                commit_cell_result(mut eng, k, move v)
+            }
+        }
+    }
+    if cycles.len() > 0u64 {
+        eval_cycles(mut eng, cycles.view_of())
+    } else {
+        eng.cycle_cells.clear()
+    }
+    eng.recalc_count += 1u64
+}
+
+/// Evaluates a 1D or 2D Excel DataTable with Review C-19 & PR-4A bounds checked BEFORE iteration.
+pub fn eval_data_table(mut eng: WorkbookEngine, def: DataTableDef) -> Result<(), calc_value.ExcelError> {
+    if def.target.cell_count() > calc_value.GENERATED_CELL_LIMIT {
+        return .Err(.Calc)
+    }
+    if eng.table_depth >= DATA_TABLE_DEPTH_LIMIT {
+        return .Err(.Calc)
+    }
+    let sh = def.target.sheet().id
+    let r0 = def.target.top()
+    let c0 = def.target.left()
+    let rows = def.target.rows()
+    let cols = def.target.cols()
+    if rows < 2u32 || cols < 2u32 { return .Err(.Value) }
+    eng.table_depth += 1u32
+    defer { eng.table_depth -= 1u32 }
+    if def.row_input is .Some(ri) && def.col_input is .Some(ci) {
+        // 2D table: corner (r0, c0) holds formula result cell reference; row headers in r0, col headers in c0
+        let saved_r = eng.get_value(ri.sheet().id, ri.row(), ri.col())
+        let saved_c = eng.get_value(ci.sheet().id, ci.row(), ci.col())
+        let corner_f = eng.get_formula(sh, r0, c0) ?? ""
+        for dr in 1u32..rows {
+            let cv = eng.get_value(sh, r0 + dr, c0)
+            for dc in 1u32..cols {
+                let rv = eng.get_value(sh, r0, c0 + dc)
+                eng.set_value(ri.sheet().id, ri.row(), ri.col(), rv)
+                eng.set_value(ci.sheet().id, ci.row(), ci.col(), cv.clone())
+                recalc(mut eng)
+                let res = if !corner_f.is_empty() { eng.get_value(sh, r0, c0) } else { calc_value.CellValue.Error { e: .Value } }
+                eng.host.set_cell(sh, r0 + dr, c0 + dc, move res)
+            }
+        }
+        eng.set_value(ri.sheet().id, ri.row(), ri.col(), move saved_r)
+        eng.set_value(ci.sheet().id, ci.row(), ci.col(), move saved_c)
+        recalc(mut eng)
+        return .Ok(())
+    }
+    if def.col_input is .Some(ci) {
+        let saved_c = eng.get_value(ci.sheet().id, ci.row(), ci.col())
+        for dr in 1u32..rows {
+            let cv = eng.get_value(sh, r0 + dr, c0)
+            eng.set_value(ci.sheet().id, ci.row(), ci.col(), move cv)
+            recalc(mut eng)
+            for dc in 1u32..cols {
+                let res = eng.get_value(sh, r0, c0 + dc)
+                eng.host.set_cell(sh, r0 + dr, c0 + dc, move res)
+            }
+        }
+        eng.set_value(ci.sheet().id, ci.row(), ci.col(), move saved_c)
+        recalc(mut eng)
+        return .Ok(())
+    }
+    if def.row_input is .Some(ri) {
+        let saved_r = eng.get_value(ri.sheet().id, ri.row(), ri.col())
+        for dc in 1u32..cols {
+            let rv = eng.get_value(sh, r0, c0 + dc)
+            eng.set_value(ri.sheet().id, ri.row(), ri.col(), move rv)
+            recalc(mut eng)
+            for dr in 1u32..rows {
+                let res = eng.get_value(sh, r0 + dr, c0)
+                eng.host.set_cell(sh, r0 + dr, c0 + dc, move res)
+            }
+        }
+        eng.set_value(ri.sheet().id, ri.row(), ri.col(), move saved_r)
+        recalc(mut eng)
+        return .Ok(())
+    }
+    .Err(.Value)
+}

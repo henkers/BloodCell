@@ -1,0 +1,589 @@
+namespace calc_func
+
+// UTF-16 exact Text functions, bounded REGEX* via Blood's pure-Blood `pkg/regex` PCRE2 engine,
+// and XXE-safe FILTERXML via Blood's pure-Blood `pkg/xml` incremental scanner.
+
+/// Slices a UTF-8 string by 0-based UTF-16 code-unit offset and length (Excel LEFT/RIGHT/MID semantics).
+fn utf16_slice(s: str, start_u16: u64, len_u16: u64) -> str {
+    if len_u16 == 0u64 { return "" }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    let pos: u64 = 0u64
+    let end_u16 = start_u16 + len_u16
+    while i < b.len && pos < end_u16 {
+        let d = std.text.decode_char(s, i)
+        let units: u64 = if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if pos >= start_u16 && pos + units <= end_u16 {
+            out.push_bytes(b[i..(i + d.len)])
+        }
+        pos += units
+        i += d.len
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+fn find_substr(hay: str, needle: str, start_u16: u64, ci: bool) -> Option<u64> {
+    if needle.is_empty() { return .Some(start_u16 + 1u64) }
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    // Decode UTF-8 scalars with UTF-16 offsets
+    let h_cps: Vec<u32> = []
+    let h_pos: Vec<u64> = []
+    let i: u64 = 0u64; let u: u64 = 0u64
+    while i < hb.len {
+        let d = std.text.decode_char(hay, i)
+        h_cps.push(if ci { calc_value.simple_fold_cp(d.c) } else { d.c })
+        h_pos.push(u)
+        u += if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    let n_cps: Vec<u32> = []
+    let j: u64 = 0u64
+    while j < nb.len {
+        let d = std.text.decode_char(needle, j)
+        n_cps.push(if ci { calc_value.simple_fold_cp(d.c) } else { d.c })
+        j += d.len
+    }
+    if n_cps.len() > h_cps.len() { return .None }
+    for hi in 0u64..(h_cps.len() - n_cps.len() + 1u64) {
+        if h_pos[hi] < start_u16 { continue }
+        let matched = true
+        for ni in 0u64..n_cps.len() {
+            if h_cps[hi + ni] != n_cps[ni] { matched = false; break }
+        }
+        if matched { return .Some(h_pos[hi] + 1u64) }
+    }
+    .None
+}
+
+fn search_wildcard(hay: str, pat: str, start_u16: u64) -> Option<u64> {
+    if !has_wildcard(pat) {
+        return find_substr(hay, unescape_wildcard(pat), start_u16, true)
+    }
+    let hb: [u8] = hay
+    let i: u64 = 0u64; let u: u64 = 0u64
+    while i <= hb.len {
+        if u >= start_u16 {
+            let tail = slice_str(hay, i, hb.len)
+            // Prefix match: append trailing `*` to wildcard pattern
+            let p2 = "${pat}*"
+            if wildcard_match_ci(p2, tail) { return .Some(u + 1u64) }
+        }
+        if i >= hb.len { break }
+        let d = std.text.decode_char(hay, i)
+        u += if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    .None
+}
+
+fn excel_trim(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let in_space = true
+    let pending_space = false
+    for ch in b {
+        if ch == 32u8 {
+            if !in_space { pending_space = true }
+        } else {
+            if pending_space { out.push_byte(32u8); pending_space = false }
+            out.push_byte(ch)
+            in_space = false
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+fn excel_clean(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for ch in b {
+        if ch >= 32u8 { out.push_byte(ch) }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+fn excel_proper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let start_word = true
+    for ch in b {
+        let is_alpha = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+        if is_alpha {
+            if start_word { out.push_byte(calc_value.ascii_upper_byte(ch)) }
+            else { out.push_byte(calc_value.ascii_lower_byte(ch)) }
+            start_word = false
+        } else {
+            out.push_byte(ch)
+            start_word = true
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+fn replace_all_str(s: str, old_s: str, new_s: str, occurrence: Option<i64>) -> str {
+    if old_s.is_empty() { return s.clone() }
+    let sb: [u8] = s
+    let ob: [u8] = old_s
+    let out = std.bytes.Bytes.with_capacity(sb.len + new_s.len())
+    let i: u64 = 0u64
+    let count: i64 = 0i64
+    while i < sb.len {
+        let matched = false
+        if i + ob.len <= sb.len {
+            matched = true
+            for k in 0u64..ob.len {
+                if sb[i + k] != ob[k] { matched = false; break }
+            }
+        }
+        if matched {
+            count += 1i64
+            let do_rep = match occurrence { .None => true, .Some(n) => count == n }
+            if do_rep {
+                out.push_bytes(new_s)
+                if out.len() > calc_value.MAX_UTF16_UNITS * 4u64 { return s.clone() }
+            } else {
+                out.push_bytes(ob)
+            }
+            i += ob.len
+        } else {
+            out.push_byte(sb[i])
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+fn eval_filterxml(doc: str, xpath: str) -> calc_value.CellValue {
+    // Pure-Blood XXE-safe XML scanner (`pkg/xml` never loads DTDs or external entities).
+    // Supports `/root/child`, `//tag`, `/root/item[2]`, and `/root/item/@attr`.
+    let xp = xpath.trim()
+    if xp.is_empty() { return .Error { e: .Value } }
+    let deep = xp.starts_with("//")
+    let raw_path = if deep { slice_str(xp, 2u64, xp.len()) }
+        else if xp.starts_with("/") { slice_str(xp, 1u64, xp.len()) }
+        else { xp.clone() }
+    let segs: Vec<str> = []
+    let cur = ""
+    let pb: [u8] = raw_path
+    for ch in pb {
+        if ch == 47u8 { if !cur.is_empty() { segs.push(cur); cur = "" } }
+        else { cur.push_byte(ch) }
+    }
+    if !cur.is_empty() { segs.push(cur) }
+    if segs.len() == 0u64 { return .Error { e: .Value } }
+    let want_attr = ""
+    let last_seg = segs[segs.len() - 1u64]
+    if last_seg.starts_with("@") {
+        want_attr = slice_str(last_seg, 1u64, last_seg.len())
+        let _ = segs.pop() catch { _ => "" }
+    }
+    let want_tag = if segs.len() > 0u64 { segs[segs.len() - 1u64].clone() } else { "" }
+    let want_idx: i64 = 0i64
+    let wb: [u8] = want_tag
+    for k in 0u64..wb.len {
+        if wb[k] == 91u8 && wb[wb.len - 1u64] == 93u8 { // '[n]'
+            let num_s = slice_str(want_tag, k + 1u64, wb.len - 1u64)
+            want_idx = std.num.parse_i64(num_s) catch { _ => 0i64 }
+            want_tag = slice_str(want_tag, 0u64, k)
+            break
+        }
+    }
+    let sc = xml.Scanner.new()
+    sc.push(doc)
+    sc.finish()
+    let stack: Vec<str> = []
+    let matches: Vec<str> = []
+    let in_target = false
+    let target_text = ""
+    let seen_idx: i64 = 0i64
+    loop {
+        let step = (try sc.next()).ok() ?? { return .Error { e: .Value } }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = (try std.text.from_utf8_slice(token.local(buf))).ok() ?? ""
+                        stack.push(name)
+                        if path_matches(stack.view_of(), segs.view_of(), want_tag, deep) {
+                            seen_idx += 1i64
+                            if want_idx == 0i64 || seen_idx == want_idx {
+                                if !want_attr.is_empty() {
+                                    if token.attr(buf, want_attr) is .Some(attr) {
+                                        let av = (try std.text.from_utf8_slice(attr.value(buf))).ok() ?? ""
+                                        matches.push(av)
+                                    }
+                                } else {
+                                    in_target = true
+                                    target_text = ""
+                                }
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        let name = (try std.text.from_utf8_slice(token.local(buf))).ok() ?? ""
+                        stack.push(name)
+                        if path_matches(stack.view_of(), segs.view_of(), want_tag, deep) {
+                            seen_idx += 1i64
+                            if want_idx == 0i64 || seen_idx == want_idx {
+                                if !want_attr.is_empty() {
+                                    if token.attr(buf, want_attr) is .Some(attr) {
+                                        let av = (try std.text.from_utf8_slice(attr.value(buf))).ok() ?? ""
+                                        matches.push(av)
+                                    }
+                                } else {
+                                    matches.push("")
+                                }
+                            }
+                        }
+                        let _ = stack.pop() catch { _ => "" }
+                    }
+                    .Text => {
+                        if in_target { target_text.push(xml.decode(token.content(buf))) }
+                    }
+                    .Cdata => {
+                        if in_target {
+                            let cv = (try std.text.from_utf8_slice(token.content(buf))).ok() ?? ""
+                            target_text.push(cv)
+                        }
+                    }
+                    .EndTag => {
+                        if in_target && stack.len() > 0u64 && stack[stack.len() - 1u64] == want_tag {
+                            matches.push(target_text)
+                            target_text = ""
+                            in_target = false
+                        }
+                        let _ = stack.pop() catch { _ => "" }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if matches.len() == 0u64 { return .Error { e: .Value } }
+    if matches.len() == 1u64 { return calc_value.val_text(matches[0u64]) }
+    let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(matches.len())
+    for mv in matches { cells.push(calc_value.val_text(mv)) }
+    make_array(matches.len().to_u32(), 1u32, move cells)
+}
+
+fn path_matches(stack: [str], segs: [str], want_tag: str, deep: bool) -> bool {
+    if stack.len == 0u64 { return false }
+    if deep { return stack[stack.len - 1u64] == want_tag }
+    if stack.len != segs.len { return false }
+    for i in 0u64..segs.len {
+        let seg = segs[i]
+        let sb: [u8] = seg
+        let clean = seg.clone()
+        for k in 0u64..sb.len {
+            if sb[k] == 91u8 { clean = slice_str(seg, 0u64, k); break }
+        }
+        if stack[i] != clean { return false }
+    }
+    true
+}
+
+fn encode_url(s: str) -> str {
+    let b: [u8] = s
+    let hex = "0123456789ABCDEF"
+    let hb: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(b.len * 3u64)
+    for ch in b {
+        let safe = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 95u8 || ch == 46u8 || ch == 126u8
+        if safe {
+            out.push_byte(ch)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hb[(ch >> 4u8).to_u64()])
+            out.push_byte(hb[(ch & 0x0Fu8).to_u64()])
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn eval_text(name: str, args: [calc_value.CellValue]) -> Option<calc_value.CellValue> {
+    match name {
+        "LEN" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_num(calc_value.utf16_len(s).to_f64()))
+        }
+        "LEFT" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let n = if args.len == 2u64 { match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            if n < 0i64 { return .Some(.Error { e: .Value }) }
+            .Some(calc_value.val_text(utf16_slice(s, 0u64, n.to_u64())))
+        }
+        "RIGHT" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let n = if args.len == 2u64 { match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            if n < 0i64 { return .Some(.Error { e: .Value }) }
+            let tot = calc_value.utf16_len(s)
+            let take = n.to_u64()
+            let start = if take >= tot { 0u64 } else { tot - take }
+            .Some(calc_value.val_text(utf16_slice(s, start, tot - start)))
+        }
+        "MID" => {
+            if args.len != 3u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let start = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let len = match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if start < 1i64 || len < 0i64 { return .Some(.Error { e: .Value }) }
+            .Some(calc_value.val_text(utf16_slice(s, (start - 1i64).to_u64(), len.to_u64())))
+        }
+        "FIND" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let find_t = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let within = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let st = if args.len == 3u64 { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            if st < 1i64 { return .Some(.Error { e: .Value }) }
+            match find_substr(within, find_t, (st - 1i64).to_u64(), false) {
+                .Some(pos) => .Some(calc_value.val_num(pos.to_f64()))
+                .None => .Some(.Error { e: .Value })
+            }
+        }
+        "SEARCH" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let find_t = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let within = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let st = if args.len == 3u64 { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 1i64 }
+            if st < 1i64 { return .Some(.Error { e: .Value }) }
+            match search_wildcard(within, find_t, (st - 1i64).to_u64()) {
+                .Some(pos) => .Some(calc_value.val_num(pos.to_f64()))
+                .None => .Some(.Error { e: .Value })
+            }
+        }
+        "LOWER" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            .Some(match to_text(args[0u64]) { .Ok(s) => calc_value.val_text(calc_value.ascii_lower(s)), .Err(e) => .Error { e } })
+        }
+        "UPPER" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            .Some(match to_text(args[0u64]) { .Ok(s) => calc_value.val_text(calc_value.ascii_upper(s)), .Err(e) => .Error { e } })
+        }
+        "PROPER" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            .Some(match to_text(args[0u64]) { .Ok(s) => calc_value.val_text(excel_proper(s)), .Err(e) => .Error { e } })
+        }
+        "TRIM" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            .Some(match to_text(args[0u64]) { .Ok(s) => calc_value.val_text(excel_trim(s)), .Err(e) => .Error { e } })
+        }
+        "CLEAN" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            .Some(match to_text(args[0u64]) { .Ok(s) => calc_value.val_text(excel_clean(s)), .Err(e) => .Error { e } })
+        }
+        "EXACT" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let a = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let b = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_bool(a == b))
+        }
+        "SUBSTITUTE" => {
+            if args.len < 3u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
+            let t = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let old_s = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let new_s = match to_text(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let occ: Option<i64> = if args.len == 4u64 {
+                let n = match to_int(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                if n < 1i64 { return .Some(.Error { e: .Value }) }
+                .Some(n)
+            } else { .None }
+            .Some(calc_value.val_text(replace_all_str(t, old_s, new_s, occ)))
+        }
+        "REPT" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let t = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let n = match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if n < 0i64 { return .Some(.Error { e: .Value }) }
+            if n == 0i64 || t.is_empty() { return .Some(calc_value.val_text("")) }
+            let unit = calc_value.utf16_len(t)
+            if unit * n.to_u64() > calc_value.MAX_UTF16_UNITS { return .Some(.Error { e: .Value }) }
+            let out = ""
+            for _ in 0i64..n { out.push(t) }
+            .Some(calc_value.val_text(out))
+        }
+        "CONCAT" | "CONCATENATE" => {
+            let out = ""
+            let units: u64 = 0u64
+            for a in args {
+                for c in flatten_values(a) {
+                    let s = match to_text(c) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                    units += calc_value.utf16_len(s)
+                    if units > calc_value.MAX_UTF16_UNITS { return .Some(.Error { e: .Calc }) }
+                    out.push(s)
+                }
+            }
+            .Some(calc_value.val_text(out))
+        }
+        "TEXTJOIN" => {
+            if args.len < 3u64 { return .Some(.Error { e: .Value }) }
+            let delim = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let ign = match to_bool(args[1u64]) { .Ok(b) => b, .Err(e) => return .Some(.Error { e }) }
+            let out = ""
+            let first = true
+            let units: u64 = 0u64
+            let d_units = calc_value.utf16_len(delim)
+            for idx in 2u64..args.len {
+                for c in flatten_values(args[idx]) {
+                    let s = match to_text(c) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+                    if ign && s.is_empty() { continue }
+                    if !first {
+                        units += d_units
+                        if units > calc_value.MAX_UTF16_UNITS { return .Some(.Error { e: .Calc }) }
+                        out.push(delim)
+                    }
+                    units += calc_value.utf16_len(s)
+                    if units > calc_value.MAX_UTF16_UNITS { return .Some(.Error { e: .Calc }) }
+                    out.push(s)
+                    first = false
+                }
+            }
+            .Some(calc_value.val_text(out))
+        }
+        "TEXTSPLIT" => {
+            if args.len < 2u64 || args.len > 6u64 { return .Some(.Error { e: .Value }) }
+            let txt = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let delim = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if delim.is_empty() { return .Some(.Error { e: .Value }) }
+            let parts: Vec<calc_value.CellValue> = []
+            let tb: [u8] = txt
+            let db: [u8] = delim
+            let i: u64 = 0u64; let start: u64 = 0u64
+            while i + db.len <= tb.len {
+                let ok = true
+                for k in 0u64..db.len { if tb[i + k] != db[k] { ok = false; break } }
+                if ok {
+                    parts.push(calc_value.val_text(slice_str(txt, start, i)))
+                    i += db.len
+                    start = i
+                } else { i += 1u64 }
+            }
+            parts.push(calc_value.val_text(slice_str(txt, start, tb.len)))
+            let n = parts.len().to_u32()
+            .Some(make_array(1u32, n, move parts))
+        }
+        "CODE" | "UNICODE" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if s.is_empty() { return .Some(.Error { e: .Value }) }
+            let d = std.text.decode_char(s, 0u64)
+            .Some(calc_value.val_num(d.c.to_f64()))
+        }
+        "CHAR" | "UNICHAR" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let cp = match to_int(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            if cp < 1i64 || cp > 0x10FFFFi64 || (name == "CHAR" && cp > 255i64) { return .Some(.Error { e: .Value }) }
+            let .Some(ch) = std.text.Char.check(cp.to_u32()) else { return .Some(.Error { e: .Value }) }
+            let out = ""
+            out.push_char(ch)
+            .Some(calc_value.val_text(out))
+        }
+        "REGEXTEST" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Some(.Error { e: .Value }) }
+            let text = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pat = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let ci = if args.len == 3u64 { (match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }) != 0i64 } else { false }
+            let opts = regex.PcreOptions { case_insensitive: ci, need_captures: false }
+            let re = (try regex.compile_pcre_with(pat, opts)).ok() ?? { return .Some(.Error { e: .Value }) }
+            let matched = (try re.try_is_match(text)).ok() ?? { return .Some(.Error { e: .Value }) }
+            .Some(calc_value.val_bool(matched))
+        }
+        "REGEXEXTRACT" => {
+            if args.len < 2u64 || args.len > 4u64 { return .Some(.Error { e: .Value }) }
+            let text = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pat = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let ret_mode = if args.len >= 3u64 && !(args[2u64] is .Missing) { match to_int(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            let ci = if args.len == 4u64 && !(args[3u64] is .Missing) { (match to_int(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }) != 0i64 } else { false }
+            let opts = regex.PcreOptions { case_insensitive: ci, need_captures: ret_mode == 2i64 }
+            let re = (try regex.compile_pcre_with(pat, opts)).ok() ?? { return .Some(.Error { e: .Value }) }
+            if ret_mode == 1i64 {
+                let hits: Vec<calc_value.CellValue> = []
+                let pos: u64 = 0u64
+                let tb: [u8] = text
+                while pos <= tb.len {
+                    let sp = (try re.try_find_at(text, pos)).ok() ?? { return .Some(.Error { e: .Value }) }
+                    let .Some(s) = sp else { break }
+                    hits.push(calc_value.val_text(slice_str(text, s.lo, s.hi)))
+                    pos = if s.hi > s.lo { s.hi } else { s.hi + 1u64 }
+                }
+                if hits.len() == 0u64 { return .Some(.Error { e: .NA }) }
+                let n = hits.len().to_u32()
+                return .Some(make_array(1u32, n, move hits))
+            }
+            let sp = (try re.try_find(text)).ok() ?? { return .Some(.Error { e: .Value }) }
+            match sp {
+                .Some(s) => .Some(calc_value.val_text(slice_str(text, s.lo, s.hi)))
+                .None => .Some(.Error { e: .NA })
+            }
+        }
+        "REGEXREPLACE" => {
+            if args.len < 3u64 || args.len > 5u64 { return .Some(.Error { e: .Value }) }
+            let text = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let pat = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let rep = match to_text(args[2u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let occ = if args.len >= 4u64 && !(args[3u64] is .Missing) { match to_int(args[3u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) } } else { 0i64 }
+            let ci = if args.len == 5u64 && !(args[4u64] is .Missing) { (match to_int(args[4u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }) != 0i64 } else { false }
+            let opts = regex.PcreOptions { case_insensitive: ci, need_captures: false }
+            let re = (try regex.compile_pcre_with(pat, opts)).ok() ?? { return .Some(.Error { e: .Value }) }
+            let tb: [u8] = text
+            let out = ""
+            let cursor: u64 = 0u64
+            let hit_idx: i64 = 0i64
+            while cursor <= tb.len {
+                let sp = (try re.try_find_at(text, cursor)).ok() ?? { return .Some(.Error { e: .Value }) }
+                let .Some(s) = sp else { break }
+                hit_idx += 1i64
+                out.push(slice_str(text, cursor, s.lo))
+                if occ == 0i64 || hit_idx == occ {
+                    out.push(rep)
+                } else {
+                    out.push(slice_str(text, s.lo, s.hi))
+                }
+                if calc_value.utf16_len(out) > calc_value.MAX_UTF16_UNITS { return .Some(.Error { e: .Value }) }
+                cursor = if s.hi > s.lo { s.hi } else {
+                    if s.hi < tb.len { out.push_byte(tb[s.hi]) }
+                    s.hi + 1u64
+                }
+                if occ != 0i64 && hit_idx >= occ { break }
+            }
+            if cursor < tb.len { out.push(slice_str(text, cursor, tb.len)) }
+            if calc_value.utf16_len(out) > calc_value.MAX_UTF16_UNITS { return .Some(.Error { e: .Value }) }
+            .Some(calc_value.val_text(out))
+        }
+        "FILTERXML" => {
+            if args.len != 2u64 { return .Some(.Error { e: .Value }) }
+            let doc = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            let xp = match to_text(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(eval_filterxml(doc, xp))
+        }
+        "ENCODEURL" => {
+            if args.len != 1u64 { return .Some(.Error { e: .Value }) }
+            let s = match to_text(args[0u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }
+            .Some(calc_value.val_text(encode_url(s)))
+        }
+        "VALUETOTEXT" => {
+            if args.len < 1u64 || args.len > 2u64 { return .Some(.Error { e: .Value }) }
+            let strict = if args.len == 2u64 { (match to_int(args[1u64]) { .Ok(v) => v, .Err(e) => return .Some(.Error { e }) }) == 1i64 } else { false }
+            let sc = first_scalar(args[0u64])
+            if strict && sc is .Text { s } { .Some(calc_value.val_text("\"${s}\"")) }
+            else { .Some(calc_value.val_text(sc.to_display_str())) }
+        }
+        "ARRAYTOTEXT" => {
+            let parts = flatten_values(args[0u64])
+            let out = ""
+            for i in 0u64..parts.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(parts[i].to_display_str())
+            }
+            .Some(calc_value.val_text(out))
+        }
+        _ => .None
+    }
+}

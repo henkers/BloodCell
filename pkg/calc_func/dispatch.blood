@@ -1,0 +1,87 @@
+namespace calc_func
+
+// Canonical single dispatcher for all value-level Excel functions in BloodCell.
+// Unmodeled functions return explicit typed `NotModeled` (Honesty Rule) rather than fake values.
+
+pub fn is_volatile(name: str) -> bool {
+    let u = calc_value.ascii_upper(name)
+    match u {
+        "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "OFFSET" | "INDIRECT" | "CELL" | "INFO" => true
+        _ => false
+    }
+}
+
+/// Calls a worksheet function by name (case-insensitive, strips `_xlfn.` if passed).
+pub fn call_function(name: str, args: [calc_value.CellValue], mut env: FuncEnv) -> calc_value.CellValue {
+    let u = calc_value.ascii_upper(name)
+    if eval_math(u, args, mut env) is .Some(v) { return v }
+    if eval_logical_info_lookup(u, args) is .Some(v) { return v }
+    if eval_text(u, args) is .Some(v) { return v }
+    if eval_datetime_fin(u, args, mut env) is .Some(v) { return v }
+    if eval_stats_eng(u, args, env) is .Some(v) { return v }
+    if is_known_unmodeled(u) {
+        return calc_value.val_nm("FUNC:${u}", "recognized Excel function not yet implemented in calc_func")
+    }
+    .Error { e: .Name }
+}
+
+/// Functions recognized as genuine Excel built-ins whose implementation is explicitly pending
+/// (counted honestly as NotModeled rather than #NAME? or fake output).
+fn is_known_unmodeled(u: str) -> bool {
+    match u {
+        "CUBEVALUE" | "CUBEMEMBER" | "CUBESET" | "CUBERANKEDMEMBER" | "CUBESETCOUNT" |
+        "CUBEKPIMEMBER" | "CUBEMEMBERPROPERTY" | "RTD" | "CALL" | "REGISTER.ID" |
+        "WEBSERVICE" | "STOCKHISTORY" | "IMAGE" | "DETECTLANGUAGE" | "TRANSLATE" |
+        "PYTHON" | "PY" | "GROUPBY" | "PIVOTBY" | "PERCENTOF" | "TRIMRANGE" |
+        "BESSELJ" | "BESSELY" | "BESSELI" | "BESSELK" | "CHISQ.DIST" | "CHISQ.INV" |
+        "T.DIST" | "T.INV" | "F.DIST" | "F.INV" | "BETA.DIST" | "BETA.INV" |
+        "BINOM.DIST" | "POISSON.DIST" | "EXPON.DIST" | "WEIBULL.DIST" | "LOGNORM.DIST" |
+        "PRICE" | "YIELD" | "DURATION" | "MDURATION" | "XLOOKUP_3D" |
+        "COUPDAYS" | "COUPPCD" | "COUPNCD" | "ACCRINT" | "MIRR" | "LINEST" | "LOGEST" => true
+        _ => false
+    }
+}
+
+/// Returns the catalog of implemented built-in function names (used by autocomplete & reports).
+pub fn implemented_functions() -> Vec<str> {
+    let names: Vec<str> = [
+        // Math & Trig
+        "SUM", "SUMSQ", "SUMPRODUCT", "PRODUCT", "ABS", "SIGN", "INT", "TRUNC",
+        "ROUND", "ROUNDDOWN", "ROUNDUP", "MROUND", "CEILING", "CEILING.MATH", "CEILING.PRECISE",
+        "FLOOR", "FLOOR.MATH", "FLOOR.PRECISE", "MOD", "QUOTIENT", "SQRT", "SQRTPI", "PI",
+        "POWER", "EXP", "LN", "LOG", "LOG10", "SIN", "COS", "TAN", "COT", "SEC", "CSC",
+        "ASIN", "ACOS", "ATAN", "ATAN2", "ACOT", "SINH", "COSH", "TANH", "COTH", "SECH", "CSCH",
+        "ASINH", "ACOSH", "ATANH", "ACOTH", "DEGREES", "RADIANS", "FACT", "FACTDOUBLE",
+        "COMBIN", "COMBINA", "PERMUT", "PERMUTATIONA", "GCD", "LCM", "EVEN", "ODD",
+        "ROMAN", "ARABIC", "BASE", "DECIMAL", "RAND", "RANDBETWEEN", "SEQUENCE",
+        "TRANSPOSE", "MMULT", "MDETERM", "MINVERSE", "SUMIF", "SUMIFS",
+        // Logical, Info, Lookup, Dynamic Arrays
+        "TRUE", "FALSE", "NA", "NOT", "AND", "OR", "XOR", "IF", "IFERROR", "IFNA", "CHOOSE",
+        "ISBLANK", "ISERROR", "ISERR", "ISNA", "ISLOGICAL", "ISNUMBER", "ISTEXT", "ISNONTEXT",
+        "ISOMITTED", "ISEVEN", "ISODD", "TYPE", "ERROR.TYPE", "N", "T", "VALUE",
+        "ROWS", "COLUMNS", "ADDRESS", "INDEX", "MATCH", "XMATCH", "VLOOKUP", "HLOOKUP",
+        "XLOOKUP", "SORT", "UNIQUE", "FILTER", "TAKE", "DROP", "TOCOL", "TOROW", "HSTACK", "VSTACK",
+        // Text, Regex, XML
+        "LEN", "LEFT", "RIGHT", "MID", "FIND", "SEARCH", "LOWER", "UPPER", "PROPER",
+        "TRIM", "CLEAN", "EXACT", "SUBSTITUTE", "REPT", "CONCAT", "CONCATENATE",
+        "TEXTJOIN", "TEXTSPLIT", "CODE", "CHAR", "UNICODE", "UNICHAR",
+        "REGEXTEST", "REGEXEXTRACT", "REGEXREPLACE", "FILTERXML", "ENCODEURL",
+        "VALUETOTEXT", "ARRAYTOTEXT",
+        // Date/Time & Financial
+        "TODAY", "NOW", "DATE", "TIME", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND",
+        "WEEKDAY", "DAYS", "EDATE", "EOMONTH", "DATEVALUE", "NETWORKDAYS", "NETWORKDAYS.INTL",
+        "YEARFRAC", "PMT", "FV", "PV", "NPER", "RATE", "NPV", "IRR", "XNPV", "XIRR",
+        "SLN", "SYD", "EFFECT", "NOMINAL",
+        // Statistical & Engineering
+        "COUNT", "COUNTA", "COUNTBLANK", "COUNTIF", "COUNTIFS", "AVERAGE", "AVERAGEA", "AVERAGEIF",
+        "MAX", "MAXA", "MIN", "MINA", "MEDIAN", "LARGE", "SMALL", "PERCENTILE", "PERCENTILE.INC",
+        "QUARTILE", "QUARTILE.INC", "VAR", "VAR.S", "VARP", "VAR.P", "VARA", "VARPA",
+        "STDEV", "STDEV.S", "STDEVP", "STDEV.P", "STDEVA", "STDEVPA", "GEOMEAN", "HARMEAN",
+        "CORREL", "PEARSON", "SLOPE", "INTERCEPT", "NORM.S.DIST", "NORM.DIST", "NORM.S.INV",
+        "NORM.INV", "GAMMALN", "GAMMALN.PRECISE", "GAMMA", "RANK", "RANK.EQ",
+        "BITAND", "BITOR", "BITXOR", "BITLSHIFT", "BITRSHIFT", "DELTA", "GESTEP",
+        "ERF", "ERF.PRECISE", "ERFC", "ERFC.PRECISE", "COMPLEX", "IMREAL", "IMAGINARY",
+        "IMABS", "IMCONJUGATE", "IMSUM", "IMPRODUCT", "CONVERT",
+    ]
+    names
+}

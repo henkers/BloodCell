@@ -1,0 +1,15 @@
+/// `calc_fml`: Excel formula evaluator, dynamic arrays, LET/LAMBDA closures,
+/// reference/database functions, Review C-18 pre-materialization guards, and
+/// Formula Explorer APIs (steps, F9 part, reads, complete, call_at, format_shown).
+/// Pure Blood (`caps: []`, zero unsafe, WASM32-clean).
+Package {
+    name: "calc_fml"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calc_value" }
+        Dep { name: "calc_soft87" }
+        Dep { name: "calc_syntax" }
+        Dep { name: "calc_func" }
+    ]
+}

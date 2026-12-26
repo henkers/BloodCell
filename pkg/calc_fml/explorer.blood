@@ -1,0 +1,223 @@
+namespace calc_fml
+
+// Formula Explorer APIs backing `dnacalc_formulas.h`:
+// formula_steps, formula_part (F9), formula_reads, complete, call_at, format_shown.
+
+@derive(Eq, Show)
+pub struct CompletionItem {
+    pub label: str
+    pub kind: str
+    pub description: str
+    pub start: u64
+    pub len: u64
+}
+
+@derive(Eq, Show)
+pub struct CallTip {
+    pub name: str
+    pub signature: str
+    pub description: str
+    pub arg_index: u32
+}
+
+/// Evaluates `text` once and returns all sub-expression steps (unevaluated IF branches are .Missing).
+pub fn formula_steps(mut h: EvalHost, text: str) -> Vec<EvalStep> {
+    h.clear_trace()
+    h.record_steps = true
+    let _ = eval_formula(mut h, text)
+    h.record_steps = false
+    h.steps.clone()
+}
+
+/// Evaluates one slice `[start, start+len)` of `text` by itself (Excel F9 partial evaluation).
+pub fn formula_part(mut h: EvalHost, text: str, start: u64, len: u64) -> calc_value.CellValue {
+    let sub = slice_utf8(text, start, start + len)
+    if sub.is_empty() { return .Error { e: .Value } }
+    let f = if sub.starts_with("=") { sub } else { "=${sub}" }
+    eval_formula(mut h, f)
+}
+
+/// Returns deduplicated `"Sheet1!B1:B3"` cell areas read while evaluating `text`.
+pub fn formula_reads(mut h: EvalHost, text: str) -> Vec<str> {
+    h.clear_trace()
+    let _ = eval_formula(mut h, text)
+    let out: Vec<str> = []
+    for a in h.reads {
+        let s = format_area(h, a)
+        let dup = false
+        for prev in out { if prev == s { dup = true; break } }
+        if !dup { out.push(s) }
+    }
+    out
+}
+
+/// Prefix completion at byte/char `caret` against built-in functions and host defined names.
+pub fn complete(h: EvalHost, text: str, caret: u64) -> Vec<CompletionItem> {
+    let b: [u8] = text
+    let c = if caret < b.len { caret } else { b.len }
+    let st = c
+    while st > 0u64 {
+        let ch = b[st - 1u64]
+        let is_id = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8) || ch == 95u8 || ch == 46u8
+        if !is_id { break }
+        st -= 1u64
+    }
+    let prefix = calc_value.ascii_upper(slice_utf8(text, st, c))
+    let items: Vec<CompletionItem> = []
+    if prefix.is_empty() { return items }
+    for nm in calc_func.implemented_functions() {
+        if nm.starts_with(prefix) {
+            items.push(CompletionItem {
+                label: nm.clone(),
+                kind: "function",
+                description: "${nm}(...)",
+                start: st,
+                len: c - st,
+            })
+        }
+    }
+    for key in h.names.keys() {
+        if key.starts_with(prefix) {
+            items.push(CompletionItem {
+                label: key.clone(),
+                kind: "defined name",
+                description: "workbook defined name",
+                start: st,
+                len: c - st,
+            })
+        }
+    }
+    items
+}
+
+/// Locates the enclosing function call around `caret` and its 0-based active argument index.
+pub fn call_at(text: str, caret: u64) -> Option<CallTip> {
+    let toks = calc_syntax.tokenize(text)
+    let depth_names: Vec<str> = []
+    let depth_args: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < toks.len() && toks[i].start < caret {
+        let t = toks[i]
+        if t.kind is .LParen {
+            let fn_name = ""
+            if i > 0u64 {
+                let prev = toks[i - 1u64]
+                if prev.kind is .Ident { fn_name = calc_value.ascii_upper(prev.text(text)) }
+            }
+            depth_names.push(fn_name)
+            depth_args.push(0u32)
+        } else if t.kind is .RParen {
+            let _ = depth_names.pop() catch { _ => "" }
+            let _ = depth_args.pop() catch { _ => 0u32 }
+        } else if t.kind is .Comma && depth_args.len() > 0u64 {
+            let top = depth_args.len() - 1u64
+            depth_args[top] = depth_args[top] + 1u32
+        }
+        i += 1u64
+    }
+    let idx = depth_names.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if !depth_names[idx].is_empty() {
+            let nm = depth_names[idx].clone()
+            return .Some(CallTip {
+                name: nm.clone(),
+                signature: "${nm}(...)",
+                description: "Excel worksheet function ${nm}",
+                arg_index: depth_args[idx],
+            })
+        }
+    }
+    .None
+}
+
+/// Excel number format renderer supporting `General`, `0`, `0.00`, `#,##0.00`, `0.00%`,
+/// currency prefix, scientific, `;` positive/negative/zero sections, and common dates (`yyyy-mm-dd`, `d mmm yyyy`).
+pub fn format_shown(val: calc_value.CellValue, fmt: str, sys: calc_value.DateSystem) -> str {
+    match val {
+        .Empty => ""
+        .Text { s } => s.clone()
+        .Bool { b } => if b { "TRUE" } else { "FALSE" }
+        .Error { e } => e.spelling()
+        .Number { v } => format_number_with_code(v, fmt, sys)
+        .Array { arr } => if arr.cells.len() > 0u64 { format_shown(arr.cells[0u64], fmt, sys) } else { "" }
+        _ => val.to_display_str()
+    }
+}
+
+fn format_number_with_code(v: f64, fmt: str, sys: calc_value.DateSystem) -> str {
+    let f = fmt.trim()
+    if f.is_empty() || calc_value.ascii_eq_ci(f, "General") {
+        return calc_value.format_excel_number(v)
+    }
+    // Split `;` sections (pos;neg;zero)
+    let sections: Vec<str> = []
+    let cur = ""
+    let fb: [u8] = f
+    for ch in fb {
+        if ch == 59u8 { sections.push(cur); cur = "" }
+        else { cur.push_byte(ch) }
+    }
+    sections.push(cur)
+    let chosen = if v < 0.0 && sections.len() >= 2u64 { sections[1u64].clone() }
+        else if v == 0.0 && sections.len() >= 3u64 { sections[2u64].clone() }
+        else { sections[0u64].clone() }
+    let lc = calc_value.ascii_lower(chosen)
+    // Date formats
+    if lc.contains("yyyy") || lc.contains("mmm") || (lc.contains("yy") && lc.contains("mm")) {
+        let .Ok((y, m, d)) = calc_value.serial_to_ymd(v.floor().to_i64(), sys) else { return "###" }
+        let months: [str] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        let mon_name = if m >= 1i32 && m <= 12i32 { months[(m - 1i32).to_u64()] } else { "???" }
+        if lc.contains("mmm") {
+            return "${d} ${mon_name} ${y}"
+        }
+        let ms = if m < 10i32 { "0${m}" } else { "${m}" }
+        let ds = if d < 10i32 { "0${d}" } else { "${d}" }
+        return "${y}-${ms}-${ds}"
+    }
+    // Percentage
+    let is_pct = chosen.contains("%")
+    let num = if is_pct { v * 100.0 } else { v }
+    let abs_n = num.abs()
+    let has_neg = v < 0.0 && sections.len() < 2u64
+    let commas = chosen.contains(",")
+    let prefix = if chosen.starts_with("$") { "$" } else { "" }
+    // Count decimals after `.`
+    let decs: u32 = 0u32
+    let seen_dot = false
+    let cb: [u8] = chosen
+    for ch in cb {
+        if ch == 46u8 { seen_dot = true }
+        else if seen_dot && (ch == 48u8 || ch == 35u8) { decs += 1u32 }
+        else if seen_dot { break }
+    }
+    let scaled = (abs_n * std.f64.pow(10.0, decs.to_f64()) + 0.5).floor()
+    let p10 = std.f64.pow(10.0, decs.to_f64())
+    let int_part = (scaled / p10).floor().to_u64()
+    let frac_part = (scaled - int_part.to_f64() * p10 + 0.5).floor().to_u64()
+    let int_s = format_u64_grouped(int_part, commas)
+    let out = if has_neg { "-${prefix}${int_s}" } else { "${prefix}${int_s}" }
+    if decs > 0u32 {
+        out.push(".")
+        let fs = "${frac_part}"
+        let pad = decs.to_u64() - fs.len()
+        for _ in 0u64..pad { out.push("0") }
+        out.push(fs)
+    }
+    if is_pct { out.push("%") }
+    out
+}
+
+fn format_u64_grouped(n: u64, commas: bool) -> str {
+    let raw = "${n}"
+    if !commas || raw.len() <= 3u64 { return raw }
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len + b.len / 3u64)
+    for i in 0u64..b.len {
+        let rem = b.len - i
+        if i > 0u64 && (rem % 3u64) == 0u64 { out.push_byte(44u8) }
+        out.push_byte(b[i])
+    }
+    (try out.to_str()).ok() ?? raw
+}

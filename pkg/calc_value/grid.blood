@@ -1,0 +1,201 @@
+namespace calc_value
+
+/// Maximum rows in an Excel worksheet (1-based: 1..=1_048_576).
+pub const MAX_ROWS: u32 = 1_048_576u32
+/// Maximum columns in an Excel worksheet (1-based: 1..=16_384, A..=XFD).
+pub const MAX_COLUMNS: u32 = 16_384u32
+/// Maximum total cells in one worksheet (computed in u64 to prevent wasm32 32-bit overflow).
+pub const MAX_SHEET_CELLS: u64 = 17_179_869_184u64
+/// Default safety cap on generated dynamic-array/lifted cells before materialization (Review C-18/C-20).
+pub const GENERATED_CELL_LIMIT: u64 = 4_194_304u64
+/// Maximum UTF-16 code units Excel stores in a single cell.
+pub const MAX_UTF16_UNITS: u64 = 32_767u64
+
+/// Refinement types for checked 1-based Excel coordinates.
+pub type ExcelRow = u32 where self >= 1u32 && self <= 1_048_576u32
+pub type ExcelCol = u32 where self >= 1u32 && self <= 16_384u32
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SheetId {
+    pub id: u32
+}
+
+pub fn SheetId.new(id: u32) -> SheetId { SheetId { id } }
+
+@derive(Copy, Eq, Show)
+pub enum GridError {
+    RowOutOfRange { row: u32 }
+    ColumnOutOfRange { col: u32 }
+    SheetMismatch { first: u32, last: u32 }
+    AreaOverflow
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CellKey {
+    priv sheet_id: u32
+    priv row_num: u32
+    priv col_num: u32
+}
+
+pub fn CellKey.new(sheet: SheetId, row: u32, col: u32) -> CellKey fails { GridError } {
+    if row == 0u32 || row > MAX_ROWS { fail GridError.RowOutOfRange { row } }
+    if col == 0u32 || col > MAX_COLUMNS { fail GridError.ColumnOutOfRange { col } }
+    CellKey { sheet_id: sheet.id, row_num: row, col_num: col }
+}
+
+pub fn CellKey.sheet(k: CellKey) -> SheetId { SheetId { id: k.sheet_id } }
+pub fn CellKey.row(k: CellKey) -> u32 { k.row_num }
+pub fn CellKey.col(k: CellKey) -> u32 { k.col_num }
+pub fn CellKey.bottom_right_default() -> CellKey {
+    CellKey { sheet_id: 0u32, row_num: MAX_ROWS, col_num: MAX_COLUMNS }
+}
+
+/// A checked rectangular range on one worksheet (inclusive 1-based bounds).
+@derive(Copy, Eq, Hash, Show)
+pub struct GridArea {
+    priv sheet_id: u32
+    priv top_row: u32
+    priv left_col: u32
+    priv bottom_row: u32
+    priv right_col: u32
+}
+
+pub fn GridArea.new(a: CellKey, b: CellKey) -> GridArea fails { GridError } {
+    if a.sheet_id != b.sheet_id {
+        fail GridError.SheetMismatch { first: a.sheet_id, last: b.sheet_id }
+    }
+    let top = if a.row_num < b.row_num { a.row_num } else { b.row_num }
+    let bottom = if a.row_num > b.row_num { a.row_num } else { b.row_num }
+    let left = if a.col_num < b.col_num { a.col_num } else { b.col_num }
+    let right = if a.col_num > b.col_num { a.col_num } else { b.col_num }
+    GridArea { sheet_id: a.sheet_id, top_row: top, left_col: left, bottom_row: bottom, right_col: right }
+}
+
+pub fn GridArea.from_bounds(sheet: SheetId, top: u32, left: u32, bottom: u32, right: u32) -> GridArea fails { GridError } {
+    let a = CellKey.new(sheet, top, left)?
+    let b = CellKey.new(sheet, bottom, right)?
+    GridArea.new(a, b)?
+}
+
+pub fn GridArea.cell(k: CellKey) -> GridArea {
+    GridArea { sheet_id: k.sheet_id, top_row: k.row_num, left_col: k.col_num, bottom_row: k.row_num, right_col: k.col_num }
+}
+
+pub fn GridArea.full_sheet(sheet: SheetId) -> GridArea {
+    GridArea { sheet_id: sheet.id, top_row: 1u32, left_col: 1u32, bottom_row: MAX_ROWS, right_col: MAX_COLUMNS }
+}
+
+pub fn GridArea.sheet(a: GridArea) -> SheetId { SheetId { id: a.sheet_id } }
+pub fn GridArea.top(a: GridArea) -> u32 { a.top_row }
+pub fn GridArea.left(a: GridArea) -> u32 { a.left_col }
+pub fn GridArea.bottom(a: GridArea) -> u32 { a.bottom_row }
+pub fn GridArea.right(a: GridArea) -> u32 { a.right_col }
+pub fn GridArea.rows(a: GridArea) -> u32 { a.bottom_row - a.top_row + 1u32 }
+pub fn GridArea.cols(a: GridArea) -> u32 { a.right_col - a.left_col + 1u32 }
+
+/// Always computed in u64 so `wasm32` targets cannot silently wrap past 2^32 (Review C-20).
+pub fn GridArea.cell_count(a: GridArea) -> u64 {
+    a.rows().to_u64() * a.cols().to_u64()
+}
+
+pub fn GridArea.contains(a: GridArea, k: CellKey) -> bool {
+    k.sheet_id == a.sheet_id
+        && k.row_num >= a.top_row && k.row_num <= a.bottom_row
+        && k.col_num >= a.left_col && k.col_num <= a.right_col
+}
+
+pub fn GridArea.intersects(a: GridArea, b: GridArea) -> bool {
+    a.sheet_id == b.sheet_id
+        && a.top_row <= b.bottom_row && b.top_row <= a.bottom_row
+        && a.left_col <= b.right_col && b.left_col <= a.right_col
+}
+
+pub fn GridArea.intersection(a: GridArea, b: GridArea) -> Option<GridArea> {
+    if !a.intersects(b) { return .None }
+    let top = if a.top_row > b.top_row { a.top_row } else { b.top_row }
+    let bottom = if a.bottom_row < b.bottom_row { a.bottom_row } else { b.bottom_row }
+    let left = if a.left_col > b.left_col { a.left_col } else { b.left_col }
+    let right = if a.right_col < b.right_col { a.right_col } else { b.right_col }
+    .Some(GridArea { sheet_id: a.sheet_id, top_row: top, left_col: left, bottom_row: bottom, right_col: right })
+}
+
+pub fn GridArea.is_single_cell(a: GridArea) -> bool {
+    a.top_row == a.bottom_row && a.left_col == a.right_col
+}
+
+/// Converts a 1-based column index (1..=16384) to Excel letters (`A`..`XFD`).
+pub fn col_to_letters(col: u32) -> str {
+    if col == 0u32 { return "" }
+    let rev: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    let n = col
+    while n > 0u32 {
+        let rem = (n - 1u32) % 26u32
+        rev.push((65u32 + rem).to_u8())
+        n = (n - 1u32) / 26u32
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Parses Excel column letters (case-insensitive ASCII, 1..=16384).
+pub fn letters_to_col(s: [u8]) -> Option<u32> {
+    if s.len == 0u64 || s.len > 3u64 { return .None }
+    let acc: u32 = 0u32
+    for b in s {
+        let upper = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        if upper < 65u8 || upper > 90u8 { return .None }
+        let digit = (upper - 64u8).to_u32()
+        acc = acc * 26u32 + digit
+    }
+    if acc == 0u32 || acc > MAX_COLUMNS { return .None }
+    .Some(acc)
+}
+
+/// Formats a 1-based cell coordinate as A1 notation (e.g. `B12`).
+pub fn format_a1(row: u32, col: u32) -> str {
+    let out = col_to_letters(col)
+    std.text.push_u64(mut out, row.to_u64())
+    out
+}
+
+/// Parses an A1 cell reference (`B12`, `$B$12`, `xfd1048576`). Returns `(row, col, abs_row, abs_col)`.
+pub fn parse_a1(text: str) -> Option<(u32, u32, bool, bool)> {
+    let b: [u8] = text
+    let n = b.len
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let abs_col = false
+    if i < n && b[i] == 36u8 {
+        abs_col = true
+        i += 1u64
+    }
+    let col_start = i
+    while i < n && ((b[i] >= 65u8 && b[i] <= 90u8) || (b[i] >= 97u8 && b[i] <= 122u8)) {
+        i += 1u64
+    }
+    if i == col_start { return .None }
+    let .Some(col) = letters_to_col(b[col_start..i]) else { return .None }
+    let abs_row = false
+    if i < n && b[i] == 36u8 {
+        abs_row = true
+        i += 1u64
+    }
+    if i >= n { return .None }
+    let row: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        row = row * 10u64 + (ch - 48u8).to_u64()
+        digits += 1u64
+        if row > MAX_ROWS.to_u64() || digits > 7u64 { return .None }
+        i += 1u64
+    }
+    if row == 0u64 { return .None }
+    .Some((row.to_u32(), col, abs_row, abs_col))
+}

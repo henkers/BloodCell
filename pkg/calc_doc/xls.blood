@@ -1,0 +1,265 @@
+namespace calc_doc
+
+// Bounded pure-Blood `.xls` (BIFF8) reader over the single shared `CfbArchive` container.
+// Covers BOF, DATEMODE (1904), BOUNDSHEET, SST (with CONTINUE safety), NUMBER, RK, MULRK,
+// LABELSST, BOOLERR, and MERGECELLS records.
+
+fn read_biff8_xl_str(b: [u8], off: u64, end: u64, has_u16_len: bool) -> Option<(str, u64)> {
+    let cur = off
+    let cch: u64 = 0u64
+    if has_u16_len {
+        let .Some(n) = read_u16_le(b, cur) else { return .None }
+        cch = n.to_u64()
+        cur += 2u64
+    } else {
+        if cur >= end { return .None }
+        cch = b[cur].to_u64()
+        cur += 1u64
+    }
+    if cur >= end { return .None }
+    let flags = b[cur]
+    cur += 1u64
+    let is_utf16 = (flags & 0x01u8) != 0u8
+    let has_ext = (flags & 0x04u8) != 0u8
+    let has_rich = (flags & 0x08u8) != 0u8
+    let rich_runs: u64 = 0u64
+    if has_rich {
+        rich_runs = (read_u16_le(b, cur) ?? 0u16).to_u64()
+        cur += 2u64
+    }
+    let ext_len: u64 = 0u64
+    if has_ext {
+        ext_len = (read_u32_le(b, cur) ?? 0u32).to_u64()
+        cur += 4u64
+    }
+    let char_bytes = if is_utf16 { cch * 2u64 } else { cch }
+    if cur + char_bytes > end { return .None }
+    let s = if is_utf16 {
+        decode_utf16_le(b[cur..(cur + char_bytes)])
+    } else {
+        // BIFF8 compressed 8-bit ISO-8859-1 -> UTF-8
+        let out = std.bytes.Bytes.with_capacity(char_bytes)
+        for i in cur..(cur + char_bytes) {
+            let ch = b[i]
+            if ch < 0x80u8 {
+                out.push_byte(ch)
+            } else {
+                out.push_byte(0xC0u8 | (ch >> 6u8))
+                out.push_byte(0x80u8 | (ch & 0x3Fu8))
+            }
+        }
+        (try out.to_str()).ok() ?? ""
+    }
+    let next = cur + char_bytes + rich_runs * 4u64 + ext_len
+    let clamped = if next < end { next } else { end }
+    .Some((s, clamped))
+}
+
+fn parse_biff8_sst(b: [u8], max_strings: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.len < 8u64 { return out }
+    let uniq = (read_u32_le(b, 4u64) ?? 0u32).to_u64()
+    let cap = if uniq < max_strings { uniq } else { max_strings }
+    let pos: u64 = 8u64
+    while pos < b.len && out.len() < cap {
+        let .Some((s, next)) = read_biff8_xl_str(b, pos, b.len, true) else { break }
+        out.push(s)
+        if next <= pos { break }
+        pos = next
+    }
+    out
+}
+
+/// Reads an `.xls` BIFF8 compound binary document using `CfbArchive`.
+pub fn read_xls_bytes(data: [u8], budgets: calc_security.LoadBudgets) -> Result<WorkbookDoc, DocError> {
+    if data.len > budgets.max_archive_bytes { return .Err(.BudgetExceeded) }
+    let cfb = CfbArchive.parse(data, budgets)?
+    let doc = WorkbookDoc.new()
+    doc.format_tag = "xls"
+    doc.sheets = []
+
+    // Detect legacy VBA project presence uniformly (Review C-01).
+    let names = cfb.stream_names()
+    for nm in names {
+        if nm == "_VBA_PROJECT_CUR" || nm == "dir" || nm == "_VBA_PROJECT" {
+            doc.vba.has_vba = true
+        }
+    }
+
+    let wb = match cfb.read_stream("Workbook", budgets) {
+        .Ok(v) => v
+        .Err(_) => cfb.read_stream("Book", budgets)?
+    }
+    let wbb = wb.view_of()
+
+    // First pass on workbook globals: DATEMODE, BOUNDSHEET list, SST.
+    let sst: Vec<str> = []
+    let sheet_offsets: Vec<u64> = []
+    let sheet_names: Vec<str> = []
+    let pos: u64 = 0u64
+    let in_globals = false
+    let bof_depth: u32 = 0u32
+    while pos + 4u64 <= wbb.len {
+        let rid = read_u16_le(wbb, pos) ?? 0u16
+        let rlen = (read_u16_le(wbb, pos + 2u64) ?? 0u16).to_u64()
+        let lo = pos + 4u64
+        let hi = lo + rlen
+        if hi > wbb.len { break }
+        pos = hi
+        if rid == 0x0809u16 && rlen >= 4u64 {
+            let dt = read_u16_le(wbb, lo + 2u64) ?? 0u16
+            if dt == 0x0005u16 { in_globals = true }
+            bof_depth += 1u32
+        } else if rid == 0x000Au16 {
+            if bof_depth > 0u32 { bof_depth -= 1u32 }
+            if in_globals { in_globals = false; break }
+        } else if in_globals {
+            match rid {
+                // DATEMODE = 0x0022
+                0x0022u16 => {
+                    if rlen >= 2u64 && (read_u16_le(wbb, lo) ?? 0u16) == 1u16 {
+                        doc.date_sys = .System1904
+                    }
+                }
+                // BOUNDSHEET = 0x0085
+                0x0085u16 => {
+                    if rlen >= 8u64 {
+                        let off = (read_u32_le(wbb, lo) ?? 0u32).to_u64()
+                        let stype = wbb[lo + 5u64]
+                        if stype == 0u8 {
+                            let nm = if read_biff8_xl_str(wbb, lo + 6u64, hi, false) is .Some((s, _)) { s } else { "Sheet${sheet_offsets.len() + 1u64}" }
+                            sheet_offsets.push(off)
+                            sheet_names.push(nm)
+                        }
+                    }
+                }
+                // SST = 0x00FC (stitch immediately following CONTINUE = 0x003C records)
+                0x00FCu16 => {
+                    let buf: Vec<u8> = []
+                    for i in lo..hi { buf.push(wbb[i]) }
+                    while pos + 4u64 <= wbb.len {
+                        let nrid = read_u16_le(wbb, pos) ?? 0u16
+                        if nrid != 0x003Cu16 { break }
+                        let nlen = (read_u16_le(wbb, pos + 2u64) ?? 0u16).to_u64()
+                        if pos + 4u64 + nlen > wbb.len { break }
+                        if buf.len() + nlen > budgets.max_entry_bytes { return .Err(.BudgetExceeded) }
+                        for i in (pos + 4u64)..(pos + 4u64 + nlen) { buf.push(wbb[i]) }
+                        pos += 4u64 + nlen
+                    }
+                    sst = parse_biff8_sst(buf.view_of(), 2_000_000u64)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Parse each worksheet substream starting at its BOUNDSHEET offset.
+    for si in 0u64..sheet_offsets.len() {
+        let sh = SheetDoc.new(sheet_names[si].clone(), (si + 1u64).to_u32())
+        let sp = sheet_offsets[si]
+        let cell_count: u64 = 0u64
+        while sp + 4u64 <= wbb.len {
+            let rid = read_u16_le(wbb, sp) ?? 0u16
+            let rlen = (read_u16_le(wbb, sp + 2u64) ?? 0u16).to_u64()
+            let lo = sp + 4u64
+            let hi = lo + rlen
+            if hi > wbb.len { break }
+            sp = hi
+            if rid == 0x000Au16 { break }
+            match rid {
+                // NUMBER = 0x0203: row(u16), col(u16), xf(u16), num(f64)
+                0x0203u16 => {
+                    if rlen >= 14u64 {
+                        let r = (read_u16_le(wbb, lo) ?? 0u16).to_u32() + 1u32
+                        let c = (read_u16_le(wbb, lo + 2u64) ?? 0u16).to_u32() + 1u32
+                        let xf = (read_u16_le(wbb, lo + 4u64) ?? 0u16).to_u32()
+                        let v = read_f64_le(wbb, lo + 6u64) ?? 0.0
+                        sh.cells.push(CellDoc { row: r, col: c, value: .Number { v }, formula: "", num_fmt: "General", style_idx: xf, origin: .Entered })
+                        cell_count += 1u64
+                    }
+                }
+                // RK = 0x027E: row(u16), col(u16), xf(u16), rk(u32)
+                0x027Eu16 => {
+                    if rlen >= 10u64 {
+                        let r = (read_u16_le(wbb, lo) ?? 0u16).to_u32() + 1u32
+                        let c = (read_u16_le(wbb, lo + 2u64) ?? 0u16).to_u32() + 1u32
+                        let xf = (read_u16_le(wbb, lo + 4u64) ?? 0u16).to_u32()
+                        let v = decode_rk(read_u32_le(wbb, lo + 6u64) ?? 0u32)
+                        sh.cells.push(CellDoc { row: r, col: c, value: .Number { v }, formula: "", num_fmt: "General", style_idx: xf, origin: .Entered })
+                        cell_count += 1u64
+                    }
+                }
+                // MULRK = 0x00BD: row(u16), colFirst(u16), [xf(u16), rk(u32)]..., colLast(u16)
+                0x00BDu16 => {
+                    if rlen >= 12u64 {
+                        let r = (read_u16_le(wbb, lo) ?? 0u16).to_u32() + 1u32
+                        let c_first = (read_u16_le(wbb, lo + 2u64) ?? 0u16).to_u32()
+                        let c_last = (read_u16_le(wbb, hi - 2u64) ?? 0u16).to_u32()
+                        let cur = lo + 4u64
+                        let col_idx = c_first
+                        while col_idx <= c_last && cur + 6u64 <= hi - 2u64 {
+                            let xf = (read_u16_le(wbb, cur) ?? 0u16).to_u32()
+                            let v = decode_rk(read_u32_le(wbb, cur + 2u64) ?? 0u32)
+                            sh.cells.push(CellDoc { row: r, col: col_idx + 1u32, value: .Number { v }, formula: "", num_fmt: "General", style_idx: xf, origin: .Entered })
+                            cell_count += 1u64
+                            cur += 6u64
+                            col_idx += 1u32
+                        }
+                    }
+                }
+                // LABELSST = 0x00FD: row(u16), col(u16), xf(u16), isst(u32)
+                0x00FDu16 => {
+                    if rlen >= 10u64 {
+                        let r = (read_u16_le(wbb, lo) ?? 0u16).to_u32() + 1u32
+                        let c = (read_u16_le(wbb, lo + 2u64) ?? 0u16).to_u32() + 1u32
+                        let xf = (read_u16_le(wbb, lo + 4u64) ?? 0u16).to_u32()
+                        let isst = (read_u32_le(wbb, lo + 6u64) ?? 0u32).to_u64()
+                        let s = if isst < sst.len() { sst[isst].clone() } else { "" }
+                        sh.cells.push(CellDoc { row: r, col: c, value: .Text { s }, formula: "", num_fmt: "General", style_idx: xf, origin: .Entered })
+                        cell_count += 1u64
+                    }
+                }
+                // BOOLERR = 0x0205: row(u16), col(u16), xf(u16), val(u8), is_err(u8)
+                0x0205u16 => {
+                    if rlen >= 8u64 {
+                        let r = (read_u16_le(wbb, lo) ?? 0u16).to_u32() + 1u32
+                        let c = (read_u16_le(wbb, lo + 2u64) ?? 0u16).to_u32() + 1u32
+                        let xf = (read_u16_le(wbb, lo + 4u64) ?? 0u16).to_u32()
+                        let val_b = wbb[lo + 6u64]
+                        let is_err = wbb[lo + 7u64] != 0u8
+                        let cv = if is_err {
+                            calc_value.CellValue.Error { e: biff12_error_value(val_b) }
+                        } else {
+                            calc_value.CellValue.Bool { b: val_b != 0u8 }
+                        }
+                        sh.cells.push(CellDoc { row: r, col: c, value: cv, formula: "", num_fmt: "General", style_idx: xf, origin: .Entered })
+                        cell_count += 1u64
+                    }
+                }
+                // MERGECELLS = 0x00E5
+                0x00E5u16 => {
+                    if rlen >= 2u64 {
+                        let cnt = (read_u16_le(wbb, lo) ?? 0u16).to_u64()
+                        for m in 0u64..cnt {
+                            let mo = lo + 2u64 + m * 8u64
+                            if mo + 8u64 > hi { break }
+                            let r1 = (read_u16_le(wbb, mo) ?? 0u16).to_u32() + 1u32
+                            let r2 = (read_u16_le(wbb, mo + 2u64) ?? 0u16).to_u32() + 1u32
+                            let c1 = (read_u16_le(wbb, mo + 4u64) ?? 0u16).to_u32() + 1u32
+                            let c2 = (read_u16_le(wbb, mo + 6u64) ?? 0u16).to_u32() + 1u32
+                            sh.merged.push(MergedRange { top: r1, left: c1, bottom: r2, right: c2 })
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if cell_count > 5_000_000u64 { return .Err(.BudgetExceeded) }
+        }
+        doc.sheets.push(sh)
+    }
+    if doc.sheets.len() == 0u64 {
+        doc.sheets.push(SheetDoc.new("Sheet1", 1u32))
+    }
+    doc.warnings.push("xls-ptg-formulas-deferred")
+    .Ok(doc)
+}

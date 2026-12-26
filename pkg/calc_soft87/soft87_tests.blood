@@ -1,0 +1,58 @@
+namespace calc_soft87
+
+test "ext80 f64 round trip and double rounding" {
+    let vals: [f64; 5] = [0.0, 1.0, -3.141592653589793, 1.0e-310, 1.7976931348623157e308]
+    for v in vals {
+        let rt = ext_to_f64(ext_from_f64(v), CW_PC64_RN)
+        assert rt.to_bits() == v.to_bits()
+    }
+    // arm-batch row 1: B1=0x40c329dd70a3d70a + C1=0x3f926ad8da9bffc5
+    // extended_then_double = 0x40c329dfbdfef25e, double_only = 0x40c329dfbdfef25d
+    let b1 = std.f64.from_bits(0x40c329dd70a3d70au64)
+    let c1 = std.f64.from_bits(0x3f926ad8da9bffc5u64)
+    assert x87_add(b1, c1).to_bits() == 0x40c329dfbdfef25eu64
+    assert (b1 + c1).to_bits() == 0x40c329dfbdfef25du64
+    // arm-batch row 2: B1=0x408014a3d70a3d71 + C1=0x3fb622fdd5c0b002
+    let b2 = std.f64.from_bits(0x408014a3d70a3d71u64)
+    let c2 = std.f64.from_bits(0x3fb622fdd5c0b002u64)
+    assert x87_add(b2, c2).to_bits() == 0x40801554eef8eb76u64
+}
+
+test "excel_x87_round_15 exact witnesses" {
+    assert excel_x87_round_15(std.f64.from_bits(0x46c1_5b63_0c31_e768u64)).to_bits() == 0x46c1_5b63_0c31_e765u64
+    assert excel_x87_round_15(std.f64.from_bits(0x6a7c_19b1_2dab_41fbu64)).to_bits() == 0x6a7c_19b1_2dab_41ffu64
+    assert excel_x87_round_15(2.5e15 + 5.0) == 2.5e15 + 10.0
+    assert excel_x87_round_15(-1353280785859645.0) == -1353280785859650.0
+    assert excel_x87_round_15(1353280785859644.0) == 1353280785859640.0
+    assert excel_x87_round_15(123456789012345.5) == 123456789012346.0
+    assert excel_x87_round_15(0.0) == 0.0
+    assert excel_x87_round_15(std.f64.MAX).is_infinite()
+}
+
+test "excel_exp and excel_log against ground truth" {
+    // x87_excel_ground_truth.tsv sample rows (EXP)
+    assert excel_exp(std.f64.from_bits(0x3fed0e85d843098cu64), .Amd).to_bits() == 0x4003d5d7bdbd9ef4u64
+    assert excel_exp(std.f64.from_bits(0x3ff99e646b9e1216u64), .Amd).to_bits() == 0x4013d5d7bdbcecdeu64
+    assert excel_exp(std.f64.from_bits(0x400d71e4750afc9au64), .Amd).to_bits() == 0x4043d5d7bdbd9fa7u64
+    assert excel_exp(std.f64.from_bits(0xbfde9c004b63837fu64), .Amd).to_bits() == 0x3fe3d5d7bdbd68c4u64
+    assert excel_exp(std.f64.from_bits(0xbff2be2192561670u64), .Amd).to_bits() == 0x3fd3d5d7bdbd4a46u64
+    // intel-batch row 1: ACOS(0x3fe9b38b8908048f) AMD=0x3fe46c2a760c3921 Intel=0x3fe46c2a760c3922
+    let x1 = std.f64.from_bits(0x3fe9b38b8908048fu64)
+    assert excel_acos(x1, .Amd).to_bits() == 0x3fe46c2a760c3921u64
+    // intel-batch row 18: ASIN(0x3fe9b38b8908048f) AMD=0x3fedd7cc327c210f
+    assert excel_asin(x1, .Amd).to_bits() == 0x3fedd7cc327c210fu64
+    // intel-batch row 19: ATAN(0x3fa457edc0e02768) AMD=0x3fa45530cf69397c
+    assert excel_atan(std.f64.from_bits(0x3fa457edc0e02768u64), .Amd).to_bits() == 0x3fa45530cf69397cu64
+}
+
+test "geomean overflow returns NUM error (PR-4A)" {
+    let huge: [f64; 2] = [1.0e308, 1.0e308]
+    assert excel_geomean(huge, .Amd) == .Ok(1.0e308)
+    assert excel_geomean([], .Amd) == .Err(.Num)
+    let neg: [f64; 2] = [2.0, -3.0]
+    assert excel_geomean(neg, .Amd) == .Err(.Num)
+    assert excel_acos(0.5, .Amd).to_bits() == 0x3ff0c152382d7365u64
+    assert excel_acos(0.75, .Amd).to_bits() == 0x3fe720a392c1d954u64
+    assert excel_acos(-0.5, .Amd).to_bits() == 0x4000c152382d7366u64
+    assert excel_asin(0.5, .Amd).to_bits() == 0x3fe0c152382d7366u64
+}

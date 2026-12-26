@@ -1,0 +1,131 @@
+namespace calc_value
+
+/// Date system used by a workbook.
+@derive(Copy, Eq, Hash, Show)
+pub enum DateSystem {
+    /// Windows default: serial 1 = 1900-01-01, with the Lotus 1-2-3 bug (serial 60 = fictitious 1900-02-29).
+    System1900
+    /// Mac legacy: serial 0 = 1904-01-01 (no leap-year bug; offset = +1462 days from 1900).
+    System1904
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4i32 == 0i32 && year % 100i32 != 0i32) || (year % 400i32 == 0i32)
+}
+
+pub fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1i32 | 3i32 | 5i32 | 7i32 | 8i32 | 10i32 | 12i32 => 31i32
+        4i32 | 6i32 | 9i32 | 11i32 => 30i32
+        2i32 => if is_leap_year(year) { 29i32 } else { 28i32 }
+        _ => 0i32
+    }
+}
+
+/// Howard Hinnant's civil-from-days / days-from-civil algorithm (exact proleptic Gregorian).
+pub fn days_from_civil(y: i32, m: i32, d: i32) -> i64 {
+    let yr = y.to_i64() - (if m <= 2i32 { 1i64 } else { 0i64 })
+    let era = (if yr >= 0i64 { yr } else { yr - 399i64 }) / 400i64
+    let yoe = yr - era * 400i64
+    let mp = m.to_i64() + (if m > 2i32 { -3i64 } else { 9i64 })
+    let doy = (153i64 * mp + 2i64) / 5i64 + d.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn civil_from_days(z: i64) -> (i32, i32, i32) {
+    let zz = z + 719468i64
+    let era = (if zz >= 0i64 { zz } else { zz - 146096i64 }) / 146097i64
+    let doe = zz - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let yr = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    (yr.to_i32(), m.to_i32(), d.to_i32())
+}
+
+// 1900-01-01 is Unix day -25567; Excel serial 1 = 1900-01-01, serial 60 = fake 1900-02-29, serial 61 = 1900-03-01.
+// 1904-01-01 is Unix day -24107; Excel 1904 serial 0 = 1904-01-01.
+const UNIX_DAY_1899_12_30: i64 = -25569i64
+const UNIX_DAY_1904_01_01: i64 = -24107i64
+
+pub fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { if b > 0i64 { q - 1i64 } else { q + 1i64 } } else { q }
+}
+
+pub fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { if b > 0i64 { r + b } else { r - b } } else { r }
+}
+
+/// Converts `(year, month, day)` to an Excel integer date serial (with Lotus 1900 bug).
+/// Supports Excel DATE() rollover (e.g., month=13, day=0, year in 0..1900 adds 1900).
+pub fn ymd_to_serial(year_in: i32, month_in: i32, day_in: i32, sys: DateSystem) -> Result<i64, ExcelError> {
+    let year = if year_in >= 0i32 && year_in < 1900i32 { year_in + 1900i32 } else { year_in }
+    if year < 1900i32 || year > 9999i32 { return .Err(.Num) }
+    // Normalize month overflow/underflow
+    let total_months = (year.to_i64() - 1900i64) * 12i64 + (month_in.to_i64() - 1i64)
+    if total_months < -12i64 || total_months > 120000i64 { return .Err(.Num) }
+    let ny = (1900i64 + div_euclid_i64(total_months, 12i64)).to_i32()
+    let nm = (rem_euclid_i64(total_months, 12i64) + 1i64).to_i32()
+    // Base day for 1st of (ny, nm), then add (day_in - 1)
+    let serial: i64 = match sys {
+        .System1900 => {
+            if ny == 1900i32 && nm == 1i32 && day_in == 0i32 {
+                0i64
+            } else {
+                let d_unix = days_from_civil(ny, nm, 1i32) + (day_in.to_i64() - 1i64)
+                let raw = d_unix - UNIX_DAY_1899_12_30
+                // Lotus 1-2-3 leap-year bug: dates before 1900-03-01 are shifted down by 1
+                if ny == 1900i32 && nm == 2i32 && day_in == 29i32 {
+                    60i64
+                } else if raw <= 60i64 && d_unix < days_from_civil(1900i32, 3i32, 1i32) {
+                    raw - 1i64
+                } else {
+                    raw
+                }
+            }
+        }
+        .System1904 => {
+            let d_unix = days_from_civil(ny, nm, 1i32) + (day_in.to_i64() - 1i64)
+            d_unix - UNIX_DAY_1904_01_01
+        }
+    }
+    if serial < 0i64 || serial > 2_958_465i64 { return .Err(.Num) }
+    .Ok(serial)
+}
+
+/// Converts an Excel date serial (integer part >= 0) back to `(year, month, day)`.
+pub fn serial_to_ymd(serial: i64, sys: DateSystem) -> Result<(i32, i32, i32), ExcelError> {
+    if serial < 0i64 || serial > 2_958_465i64 { return .Err(.Num) }
+    match sys {
+        .System1900 => {
+            if serial == 0i64 { return .Ok((1900i32, 1i32, 0i32)) }
+            if serial == 60i64 { return .Ok((1900i32, 2i32, 29i32)) }
+            let d_unix = if serial < 60i64 {
+                serial + UNIX_DAY_1899_12_30 + 1i64
+            } else {
+                serial + UNIX_DAY_1899_12_30
+            }
+            .Ok(civil_from_days(d_unix))
+        }
+        .System1904 => {
+            .Ok(civil_from_days(serial + UNIX_DAY_1904_01_01))
+        }
+    }
+}
+
+/// Converts an Excel date serial to day-of-week: 0 = Sunday .. 6 = Saturday.
+pub fn serial_weekday_sun0(serial: i64, sys: DateSystem) -> i32 {
+    let d_unix = match sys {
+        .System1900 => if serial < 60i64 { serial + UNIX_DAY_1899_12_30 + 1i64 } else { serial + UNIX_DAY_1899_12_30 }
+        .System1904 => serial + UNIX_DAY_1904_01_01
+    }
+    // 1970-01-01 (unix day 0) was Thursday (4)
+    (rem_euclid_i64(d_unix + 4i64, 7i64)).to_i32()
+}

@@ -1,0 +1,60 @@
+namespace calc_value
+
+/// Which vendor's microcode model answers the four x87 instructions whose last bit
+/// Intel and AMD leave open (`F2XM1`, `FYL2X`, `FPATAN`, `FPTAN`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ProcessorModel {
+    Amd
+    Intel
+}
+
+/// Numeric evaluation policy (carried explicitly — no hidden global state).
+@derive(Copy, Eq, Hash, Show)
+pub enum NumericMode {
+    /// Default: on x86-64 builds with hardware x87 shim enabled, uses hardware x87;
+    /// on ARM64/WASM/portable builds, uses the AMD software x87 model (Excel's reference PC).
+    Fast
+    /// Software x87 using AMD's four transcendental models on every CPU/OS/WASM.
+    Amd
+    /// Software x87 using Intel's four transcendental models on every CPU/OS/WASM.
+    Intel
+    /// Reference exact-rounded x87 (no vendor microcode quirks; used for tests/diagnostics).
+    ExactRef
+    /// Explicit hardware x87 (refused on ARM64/WASM).
+    Hardware
+}
+
+/// Excel's largest representable finite number sentinel for overflow comparisons (`~1.7976931348623157e308`).
+pub const EXCEL_MAX_NUMBER: f64 = 1.7976931348623157e308
+
+/// Returns true iff `x` is a valid Excel worksheet number (finite, never NaN or Inf).
+pub fn is_excel_number(x: f64) -> bool {
+    x.is_finite()
+}
+
+/// Normalizes `-0.0` to `+0.0` for Excel cell storage.
+pub fn normalize_zero(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+/// Normalizes an f64 into a worksheet number or `#NUM!` (Excel cells never hold NaN or Inf).
+pub fn checked_number(x: f64) -> Result<f64, ExcelError> {
+    if x.is_finite() {
+        .Ok(normalize_zero(x))
+    } else {
+        .Err(.Num)
+    }
+}
+
+/// Excel's exact 15-significant-digit equality comparison tolerance helper (used in some Excel ops;
+/// NOTE: worksheet `=` uses direct IEEE-754 binary64 equality!).
+pub fn excel_ieee_eq(a: f64, b: f64) -> bool {
+    a == b
+}
+
+/// Canonical Excel cell subtraction "close-to-zero" rule is NOT applied unconditionally;
+/// helper for explicit Excel places that snap near-zero residuals.
+pub fn approx_zero_snap(a: f64, b: f64, diff: f64) -> f64 {
+    if a == b { return 0.0 }
+    diff
+}

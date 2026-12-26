@@ -1,0 +1,991 @@
+namespace calc_fml
+
+// Excel formula evaluator with lexical LET/LAMBDA closures, dynamic-array broadcasting,
+// Review C-18 pre-materialization cell-limit guards, sparse whole-col/row aggregate clipping,
+// reference-aware functions (OFFSET/INDIRECT/ROW/COLUMN), and Database (D*) functions.
+
+pub const CALL_DEPTH_LIMIT: u32 = 64u32
+
+pub struct ClosureDef {
+    pub params: Vec<str>
+    pub ast: calc_syntax.FormulaAst
+    pub body_node: u32
+    pub env_names: Vec<str>
+    pub env_vals: Vec<EvalVal>
+}
+
+pub enum EvalVal {
+    Cell { v: calc_value.CellValue }
+    Lambda { id: u32 }
+}
+
+pub struct EvalCtx {
+    pub closures: Vec<ClosureDef>
+    pub scope_names: Vec<str>
+    pub scope_vals: Vec<EvalVal>
+    pub depth: u32
+}
+
+pub fn EvalCtx.new() -> EvalCtx {
+    EvalCtx { closures: [], scope_names: [], scope_vals: [], depth: 0u32 }
+}
+
+fn EvalCtx.lookup(ctx: EvalCtx, name: str) -> Option<EvalVal> {
+    let u = calc_value.ascii_upper(name)
+    let i = ctx.scope_names.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.scope_names[i] == u {
+            return .Some(ctx.scope_vals[i].clone())
+        }
+    }
+    .None
+}
+
+fn EvalCtx.push_binding(mut ctx: EvalCtx, name: str, move val: EvalVal) {
+    ctx.scope_names.push(calc_value.ascii_upper(name))
+    ctx.scope_vals.push(move val)
+}
+
+fn EvalCtx.truncate_scope(mut ctx: EvalCtx, mark: u64) {
+    while ctx.scope_names.len() > mark {
+        let _ = ctx.scope_names.pop() catch { _ => "" }
+        let _ = ctx.scope_vals.pop() catch { _ => EvalVal.Cell { v: .Empty } }
+    }
+}
+
+fn clone_eval_val(ev: EvalVal) -> EvalVal {
+    match ev {
+        .Cell { v } => .Cell { v: v.clone() }
+        .Lambda { id } => .Lambda { id }
+    }
+}
+
+pub fn EvalVal.dup(ev: EvalVal) -> EvalVal { clone_eval_val(ev) }
+
+/// Public entry: parse and evaluate a formula string against `h`.
+pub fn eval_formula(mut h: EvalHost, text: str) -> calc_value.CellValue {
+    let ast = calc_syntax.parse_formula(text)
+    if !ast.ok() { return .Error { e: .Value } }
+    let ctx = EvalCtx.new()
+    let res = eval_node(mut h, ast, ast.root, mut ctx)
+    materialize_for_cell(mut h, res)
+}
+
+/// Evaluates an already-parsed AST against `h`.
+pub fn eval_ast(mut h: EvalHost, ast: calc_syntax.FormulaAst) -> calc_value.CellValue {
+    if !ast.ok() { return .Error { e: .Value } }
+    let ctx = EvalCtx.new()
+    let res = eval_node(mut h, ast, ast.root, mut ctx)
+    materialize_for_cell(mut h, res)
+}
+
+fn materialize_for_cell(mut h: EvalHost, ev: EvalVal) -> calc_value.CellValue {
+    match ev {
+        .Lambda { .. } => .Error { e: .Calc }
+        .Cell { v } => match v {
+            .Ref { r } => deref_value(mut h, r)
+            other => other.clone()
+        }
+    }
+}
+
+/// Review C-18 guard: checks `area.cell_count() <= GENERATED_CELL_LIMIT` BEFORE allocating/iterating!
+pub fn deref_area(mut h: EvalHost, a: calc_value.GridArea) -> calc_value.CellValue {
+    h.record_read(a)
+    if a.is_single_cell() {
+        return h.get_cell(a.sheet().id, a.top(), a.left())
+    }
+    let count = a.cell_count()
+    if count > calc_value.GENERATED_CELL_LIMIT {
+        return .Error { e: .Calc }
+    }
+    let rows = a.rows()
+    let cols = a.cols()
+    let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(count)
+    let sh = a.sheet().id
+    for r in a.top()..(a.bottom() + 1u32) {
+        for c in a.left()..(a.right() + 1u32) {
+            cells.push(h.get_cell(sh, r, c))
+        }
+    }
+    calc_func.make_array(rows, cols, move cells)
+}
+
+pub fn deref_value(mut h: EvalHost, r: calc_value.CalcRef) -> calc_value.CellValue {
+    if r.areas.len() == 0u64 { return .Error { e: .Ref } }
+    if r.areas.len() == 1u64 { return deref_area(mut h, r.areas[0u64]) }
+    // Multi-area union returns #VALUE! unless consumed by an aggregate
+    .Error { e: .Value }
+}
+
+/// Dereferences a value for aggregate functions, clipping whole-col/row refs to used sheet bounds
+/// so `=SUM(A:A)` executes in O(used_cells) instead of failing C-18 or scanning 1,048,576 rows.
+fn deref_for_aggregate(mut h: EvalHost, v: calc_value.CellValue) -> calc_value.CellValue {
+    match v {
+        .Ref { r } => {
+            if r.areas.len() == 1u64 {
+                let a = r.areas[0u64]
+                if a.cell_count() > calc_value.GENERATED_CELL_LIMIT {
+                    h.record_read(a)
+                    match h.clip_to_used(a) {
+                        .None => return .Empty
+                        .Some(clipped) => {
+                            if clipped.cell_count() > calc_value.GENERATED_CELL_LIMIT {
+                                return .Error { e: .Calc }
+                            }
+                            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(clipped.cell_count())
+                            let sh = clipped.sheet().id
+                            for rr in clipped.top()..(clipped.bottom() + 1u32) {
+                                for cc in clipped.left()..(clipped.right() + 1u32) {
+                                    cells.push(h.get_cell(sh, rr, cc))
+                                }
+                            }
+                            return calc_func.make_array(clipped.rows(), clipped.cols(), move cells)
+                        }
+                    }
+                }
+                return deref_area(mut h, a)
+            }
+            // Union: collect values from each area
+            let cells: Vec<calc_value.CellValue> = []
+            for a in r.areas {
+                h.record_read(a)
+                let eff = if a.cell_count() > calc_value.GENERATED_CELL_LIMIT {
+                    match h.clip_to_used(a) { .Some(cl) => cl, .None => continue }
+                } else { a }
+                if cells.len() + eff.cell_count() > calc_value.GENERATED_CELL_LIMIT {
+                    return .Error { e: .Calc }
+                }
+                let sh = eff.sheet().id
+                for rr in eff.top()..(eff.bottom() + 1u32) {
+                    for cc in eff.left()..(eff.right() + 1u32) {
+                        cells.push(h.get_cell(sh, rr, cc))
+                    }
+                }
+            }
+            if cells.len() == 0u64 { .Empty } else { calc_func.make_array(cells.len().to_u32(), 1u32, move cells) }
+        }
+        other => other.clone()
+    }
+}
+
+fn eval_node(mut h: EvalHost, ast: calc_syntax.FormulaAst, node_idx: u32, mut ctx: EvalCtx) -> EvalVal {
+    if ctx.depth > CALL_DEPTH_LIMIT || h.call_depth > CALL_DEPTH_LIMIT {
+        return .Cell { v: .Error { e: .Value } }
+    }
+    let idx = node_idx.to_u64()
+    if idx >= ast.nodes.len() { return .Cell { v: .Error { e: .Value } } }
+    let node = ast.nodes[idx].clone()
+    let d = ctx.depth
+    ctx.depth += 1u32
+    let out: EvalVal = match node.kind {
+        .Empty => .Cell { v: .Empty }
+        .Missing => .Cell { v: .Missing }
+        .Number { v } => .Cell { v: calc_value.val_num(v) }
+        .Text { s } => .Cell { v: calc_value.val_text(s) }
+        .Bool { b } => .Cell { v: calc_value.val_bool(b) }
+        .Error { e } => .Cell { v: .Error { e } }
+        .CellRef { sheet, row, col, .. } => {
+            match h.find_sheet(sheet) {
+                .None => .Cell { v: .Error { e: .Ref } }
+                .Some(sh) => {
+                    match try calc_value.CellKey.new(calc_value.SheetId.new(sh), row, col) {
+                        .Err(_) => .Cell { v: .Error { e: .Ref } }
+                        .Ok(k) => .Cell { v: .Ref { r: calc_value.CalcRef.cell(k) } }
+                    }
+                }
+            }
+        }
+        .WholeCol { sheet, col, .. } => {
+            match h.find_sheet(sheet) {
+                .None => .Cell { v: .Error { e: .Ref } }
+                .Some(sh) => {
+                    match try calc_value.GridArea.from_bounds(calc_value.SheetId.new(sh), 1u32, col, calc_value.MAX_ROWS, col) {
+                        .Err(_) => .Cell { v: .Error { e: .Ref } }
+                        .Ok(a) => .Cell { v: .Ref { r: calc_value.CalcRef.single(a) } }
+                    }
+                }
+            }
+        }
+        .WholeRow { sheet, row, .. } => {
+            match h.find_sheet(sheet) {
+                .None => .Cell { v: .Error { e: .Ref } }
+                .Some(sh) => {
+                    match try calc_value.GridArea.from_bounds(calc_value.SheetId.new(sh), row, 1u32, row, calc_value.MAX_COLUMNS) {
+                        .Err(_) => .Cell { v: .Error { e: .Ref } }
+                        .Ok(a) => .Cell { v: .Ref { r: calc_value.CalcRef.single(a) } }
+                    }
+                }
+            }
+        }
+        .Name { sheet, ident } => {
+            if sheet.is_empty() {
+                if ctx.lookup(ident) is .Some(bound) {
+                    ctx.depth -= 1u32
+                    if h.record_steps {
+                        let shown = match bound { .Cell { v } => v.clone(), .Lambda { .. } => calc_value.CellValue.Error { e: .Calc } }
+                        h.record_step(node.start, node.len, d, shown)
+                    }
+                    return bound
+                }
+            }
+            if h.get_name(ident) is .Some(def_text) {
+                if h.call_depth >= CALL_DEPTH_LIMIT {
+                    .Cell { v: .Error { e: .Value } }
+                } else {
+                    h.call_depth += 1u32
+                    let sub_ast = calc_syntax.parse_formula(def_text)
+                    let sv = if sub_ast.ok() {
+                        let sub_ctx = EvalCtx.new()
+                        eval_node(mut h, sub_ast, sub_ast.root, mut sub_ctx)
+                    } else { .Cell { v: .Error { e: .Ref } } }
+                    h.call_depth -= 1u32
+                    sv
+                }
+            } else {
+                .Cell { v: .Error { e: .Name } }
+            }
+        }
+        .TableRef { table, spec } => {
+            .Cell { v: calc_value.val_nm("STRUCTURED_REF", "table reference ${table}[${spec}] requires calc_host table metadata") }
+        }
+        .ArrayLit { rows, cols, elems } => {
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(elems.len())
+            for ei in elems {
+                let ev = eval_node(mut h, ast, ei, mut ctx)
+                cells.push(materialize_for_cell(mut h, ev))
+            }
+            .Cell { v: calc_func.make_array(rows, cols, move cells) }
+        }
+        .Unary { op, operand } => eval_unary(mut h, ast, op, operand, mut ctx)
+        .Binary { op, lhs, rhs } => eval_binary(mut h, ast, op, lhs, rhs, mut ctx)
+        .Call { name, args } => eval_call(mut h, ast, name, args.view_of(), mut ctx)
+        .Invoke { callee, args } => {
+            let fn_ev = eval_node(mut h, ast, callee, mut ctx)
+            match fn_ev {
+                .Lambda { id } => {
+                    let arg_vals: Vec<EvalVal> = Vec.with_capacity<EvalVal>(args.len())
+                    for ai in args { arg_vals.push(eval_node(mut h, ast, ai, mut ctx)) }
+                    invoke_closure(mut h, mut ctx, id, arg_vals.view_of())
+                }
+                _ => .Cell { v: .Error { e: .Value } }
+            }
+        }
+    }
+    ctx.depth -= 1u32
+    if h.record_steps {
+        let step_v = match out {
+            .Lambda { .. } => calc_value.CellValue.Error { e: .Calc }
+            .Cell { v } => match v {
+                .Ref { r } => if r.areas.len() == 1u64 && r.areas[0u64].cell_count() > calc_value.GENERATED_CELL_LIMIT {
+                    calc_value.CellValue.Error { e: .Calc }
+                } else { v.clone() }
+                other => other.clone()
+            }
+        }
+        h.record_step(node.start, node.len, d, step_v)
+    }
+    out
+}
+
+fn eval_unary(mut h: EvalHost, ast: calc_syntax.FormulaAst, op: calc_syntax.UnaryOp, operand: u32, mut ctx: EvalCtx) -> EvalVal {
+    let ev = eval_node(mut h, ast, operand, mut ctx)
+    match op {
+        .SpillHash => {
+            if ev is .Cell { v: .Ref { r } } {
+                if r.first_area() is .Some(a) {
+                    let key = pack_cell_key(a.sheet().id, a.top(), a.left())
+                    if h.spill_areas.get_cloned(key) is .Some(sa) {
+                        return .Cell { v: .Ref { r: calc_value.CalcRef.single(sa) } }
+                    }
+                    return .Cell { v: .Error { e: .Ref } }
+                }
+            }
+            .Cell { v: .Error { e: .Ref } }
+        }
+        .ImplicitAt => {
+            if ev is .Cell { v: .Ref { r } } {
+                if r.first_area() is .Some(a) {
+                    if a.rows() > 1u32 && a.cols() == 1u32 {
+                        let rr = h.anchor.row()
+                        if rr >= a.top() && rr <= a.bottom() {
+                            return .Cell { v: h.get_cell(a.sheet().id, rr, a.left()) }
+                        }
+                        return .Cell { v: .Error { e: .Value } }
+                    }
+                    if a.cols() > 1u32 && a.rows() == 1u32 {
+                        let cc = h.anchor.col()
+                        if cc >= a.left() && cc <= a.right() {
+                            return .Cell { v: h.get_cell(a.sheet().id, a.top(), cc) }
+                        }
+                        return .Cell { v: .Error { e: .Value } }
+                    }
+                    return .Cell { v: deref_area(mut h, a) }
+                }
+            }
+            .Cell { v: calc_func.first_scalar(materialize_for_cell(mut h, ev)) }
+        }
+        .Plus => {
+            let v = materialize_for_cell(mut h, ev)
+            .Cell { v: lift_unary(v, 0u8) }
+        }
+        .Neg => {
+            let v = materialize_for_cell(mut h, ev)
+            .Cell { v: lift_unary(v, 1u8) }
+        }
+        .Percent => {
+            let v = materialize_for_cell(mut h, ev)
+            .Cell { v: lift_unary(v, 2u8) }
+        }
+    }
+}
+
+fn lift_unary(v: calc_value.CellValue, op: u8) -> calc_value.CellValue {
+    match v {
+        .Array { arr } => {
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(arr.cells.len())
+            for c in arr.cells { cells.push(apply_scalar_unary(c, op)) }
+            calc_func.make_array(arr.rows, arr.cols, move cells)
+        }
+        other => apply_scalar_unary(other, op)
+    }
+}
+
+fn apply_scalar_unary(v: calc_value.CellValue, op: u8) -> calc_value.CellValue {
+    if op == 0u8 { return v.clone() }
+    match calc_func.to_num(v) {
+        .Err(e) => .Error { e }
+        .Ok(x) => if op == 1u8 { calc_value.val_num(-x) } else { calc_value.val_num(calc_soft87.x87_div(x, 100.0)) }
+    }
+}
+
+fn eval_binary(mut h: EvalHost, ast: calc_syntax.FormulaAst, op: calc_syntax.BinOp, lhs: u32, rhs: u32, mut ctx: EvalCtx) -> EvalVal {
+    let lv = eval_node(mut h, ast, lhs, mut ctx)
+    let rv = eval_node(mut h, ast, rhs, mut ctx)
+    match op {
+        .Range => {
+            if lv is .Cell { v: .Ref { r: lr } } && rv is .Cell { v: .Ref { r: rr } } {
+                if lr.first_area() is .Some(a) && rr.first_area() is .Some(b) {
+                    if a.sheet().id != b.sheet().id { return .Cell { v: .Error { e: .Value } } }
+                    let top = if a.top() < b.top() { a.top() } else { b.top() }
+                    let bot = if a.bottom() > b.bottom() { a.bottom() } else { b.bottom() }
+                    let lft = if a.left() < b.left() { a.left() } else { b.left() }
+                    let rgt = if a.right() > b.right() { a.right() } else { b.right() }
+                    match try calc_value.GridArea.from_bounds(a.sheet(), top, lft, bot, rgt) {
+                        .Ok(merged) => return .Cell { v: .Ref { r: calc_value.CalcRef.single(merged) } }
+                        .Err(_) => return .Cell { v: .Error { e: .Ref } }
+                    }
+                }
+            }
+            .Cell { v: .Error { e: .Ref } }
+        }
+        .Intersect => {
+            if lv is .Cell { v: .Ref { r: lr } } && rv is .Cell { v: .Ref { r: rr } } {
+                if lr.first_area() is .Some(a) && rr.first_area() is .Some(b) {
+                    return match a.intersection(b) {
+                        .Some(ix) => .Cell { v: .Ref { r: calc_value.CalcRef.single(ix) } }
+                        .None => .Cell { v: .Error { e: .Null } }
+                    }
+                }
+            }
+            .Cell { v: .Error { e: .Value } }
+        }
+        .Union => {
+            if lv is .Cell { v: .Ref { r: lr } } && rv is .Cell { v: .Ref { r: rr } } {
+                let areas: Vec<calc_value.GridArea> = []
+                for a in lr.areas { areas.push(a) }
+                for b in rr.areas { areas.push(b) }
+                return .Cell { v: .Ref { r: calc_value.CalcRef { areas } } }
+            }
+            .Cell { v: .Error { e: .Value } }
+        }
+        _ => {
+            // Review C-18 guard happens inside materialize_for_cell -> deref_area
+            let a = materialize_for_cell(mut h, lv)
+            let b = materialize_for_cell(mut h, rv)
+            .Cell { v: lift_binary(a, b, op, h.env.mode) }
+        }
+    }
+}
+
+fn lift_binary(a: calc_value.CellValue, b: calc_value.CellValue, op: calc_syntax.BinOp, mode: calc_value.NumericMode) -> calc_value.CellValue {
+    let a_arr = a is .Array { .. }
+    let b_arr = b is .Array { .. }
+    if !a_arr && !b_arr {
+        return scalar_binary(a, b, op, mode)
+    }
+    let (ar, ac) = calc_func.matrix_dims(a)
+    let (br, bc) = calc_func.matrix_dims(b)
+    let rows = if ar > br { ar } else { br }
+    let cols = if ac > bc { ac } else { bc }
+    if calc_func.checked_array_cells(rows.to_u64(), cols.to_u64()) is .Err(e) {
+        return .Error { e }
+    }
+    let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rows.to_u64() * cols.to_u64())
+    for r in 0u32..rows {
+        for c in 0u32..cols {
+            let av = if ar == 1u32 { calc_func.matrix_get(a, 0u32, if ac == 1u32 { 0u32 } else { c }) }
+                else { calc_func.matrix_get(a, r, if ac == 1u32 { 0u32 } else { c }) }
+            let bv = if br == 1u32 { calc_func.matrix_get(b, 0u32, if bc == 1u32 { 0u32 } else { c }) }
+                else { calc_func.matrix_get(b, r, if bc == 1u32 { 0u32 } else { c }) }
+            cells.push(scalar_binary(av, bv, op, mode))
+        }
+    }
+    calc_func.make_array(rows, cols, move cells)
+}
+
+fn scalar_binary(a: calc_value.CellValue, b: calc_value.CellValue, op: calc_syntax.BinOp, mode: calc_value.NumericMode) -> calc_value.CellValue {
+    if a is .Error { e } { return .Error { e } }
+    if b is .Error { e } { return .Error { e } }
+    match op {
+        .Concat => {
+            let sa = match calc_func.to_text(a) { .Ok(s) => s, .Err(e) => return .Error { e } }
+            let sb = match calc_func.to_text(b) { .Ok(s) => s, .Err(e) => return .Error { e } }
+            if calc_value.utf16_len(sa) + calc_value.utf16_len(sb) > calc_value.MAX_UTF16_UNITS {
+                return .Error { e: .Calc }
+            }
+            calc_value.val_text("${sa}${sb}")
+        }
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            match calc_value.excel_compare(a, b) {
+                .Err(e) => .Error { e }
+                .Ok(ord) => {
+                    let res = match op {
+                        .Eq => ord is .Equal
+                        .Ne => !(ord is .Equal)
+                        .Lt => ord is .Less
+                        .Le => ord is .Less | .Equal
+                        .Gt => ord is .Greater
+                        .Ge => ord is .Greater | .Equal
+                        _ => false
+                    }
+                    calc_value.val_bool(res)
+                }
+            }
+        }
+        .Add | .Sub | .Mul | .Div | .Pow => {
+            let x = match calc_func.to_num(a) { .Ok(v) => v, .Err(e) => return .Error { e } }
+            let y = match calc_func.to_num(b) { .Ok(v) => v, .Err(e) => return .Error { e } }
+            match op {
+                .Add => calc_value.val_num(calc_soft87.x87_add(x, y))
+                .Sub => calc_value.val_num(calc_soft87.x87_sub(x, y))
+                .Mul => calc_value.val_num(calc_soft87.x87_mul(x, y))
+                .Div => if y == 0.0 { .Error { e: .Div0 } } else { calc_value.val_num(calc_soft87.x87_div(x, y)) }
+                .Pow => {
+                    if x == 0.0 && y < 0.0 { .Error { e: .Div0 } }
+                    else if x == 0.0 && y == 0.0 { .Error { e: .Num } }
+                    else { calc_value.val_num(calc_soft87.excel_pow(x, y, mode)) }
+                }
+                _ => .Error { e: .Value }
+            }
+        }
+        _ => .Error { e: .Value }
+    }
+}
+
+fn invoke_closure(mut h: EvalHost, mut ctx: EvalCtx, id: u32, args: [EvalVal]) -> EvalVal {
+    if h.call_depth >= CALL_DEPTH_LIMIT { return .Cell { v: .Error { e: .Value } } }
+    let idx = id.to_u64()
+    if idx >= ctx.closures.len() { return .Cell { v: .Error { e: .Value } } }
+    let params = ctx.closures[idx].params.clone()
+    let body_ast = ctx.closures[idx].ast.clone()
+    let body_node = ctx.closures[idx].body_node
+    let env_names = ctx.closures[idx].env_names.clone()
+    let env_vals = clone_eval_vals(ctx.closures[idx].env_vals.view_of())
+    let mark = ctx.scope_names.len()
+    for i in 0u64..env_names.len() {
+        ctx.scope_names.push(env_names[i].clone())
+        ctx.scope_vals.push(env_vals[i].clone())
+    }
+    for i in 0u64..params.len() {
+        let av = if i < args.len { args[i].clone() } else { EvalVal.Cell { v: .Missing } }
+        ctx.push_binding(params[i], move av)
+    }
+    h.call_depth += 1u32
+    let out = eval_node(mut h, body_ast, body_node, mut ctx)
+    h.call_depth -= 1u32
+    ctx.truncate_scope(mark)
+    out
+}
+
+fn clone_eval_vals(src: [EvalVal]) -> Vec<EvalVal> {
+    let out: Vec<EvalVal> = Vec.with_capacity<EvalVal>(src.len)
+    for ev in src { out.push(ev.clone()) }
+    out
+}
+
+fn mark_skipped_branch(mut h: EvalHost, ast: calc_syntax.FormulaAst, node_idx: u32, depth: u32) {
+    if !h.record_steps { return }
+    let idx = node_idx.to_u64()
+    if idx >= ast.nodes.len() { return }
+    let n = ast.nodes[idx]
+    h.record_step(n.start, n.len, depth, .Missing)
+}
+
+fn eval_call(mut h: EvalHost, ast: calc_syntax.FormulaAst, name: str, args: [u32], mut ctx: EvalCtx) -> EvalVal {
+    let u = calc_value.ascii_upper(name)
+    // User-defined function via host callback (dnacalc_formulas.h dna_define)
+    if !is_special_form(u) && h.udf_cb is .Some(cb) {
+        let mat_args: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(args.len)
+        for ai in args { mat_args.push(materialize_for_cell(mut h, eval_node(mut h, ast, ai, mut ctx))) }
+        if cb(h.udf_user, u, mat_args.view_of()) is .Some(uv) {
+            return .Cell { v: uv.clone() }
+        }
+        return .Cell { v: calc_func.call_function(u, mat_args.view_of(), mut h.env) }
+    }
+    // Check if calling a bound LAMBDA parameter/LET variable (e.g. f(5))
+    if ctx.lookup(u) is .Some(EvalVal.Lambda { id }) {
+        let arg_vals: Vec<EvalVal> = Vec.with_capacity<EvalVal>(args.len)
+        for ai in args { arg_vals.push(eval_node(mut h, ast, ai, mut ctx)) }
+        return invoke_closure(mut h, mut ctx, id, arg_vals.view_of())
+    }
+    // Special lazy/closure forms
+    match u {
+        "IF" => {
+            if args.len < 2u64 || args.len > 3u64 { return .Cell { v: .Error { e: .Value } } }
+            let cond_v = materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))
+            match calc_func.to_bool(cond_v) {
+                .Err(e) => .Cell { v: .Error { e } }
+                .Ok(b) => {
+                    if b {
+                        if args.len == 3u64 { mark_skipped_branch(mut h, ast, args[2u64], ctx.depth) }
+                        eval_node(mut h, ast, args[1u64], mut ctx)
+                    } else {
+                        mark_skipped_branch(mut h, ast, args[1u64], ctx.depth)
+                        if args.len == 3u64 { eval_node(mut h, ast, args[2u64], mut ctx) }
+                        else { .Cell { v: calc_value.val_bool(false) } }
+                    }
+                }
+            }
+        }
+        "IFERROR" => {
+            if args.len != 2u64 { return .Cell { v: .Error { e: .Value } } }
+            let first = materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))
+            if first is .Error { .. } {
+                eval_node(mut h, ast, args[1u64], mut ctx)
+            } else {
+                mark_skipped_branch(mut h, ast, args[1u64], ctx.depth)
+                .Cell { v: first }
+            }
+        }
+        "IFNA" => {
+            if args.len != 2u64 { return .Cell { v: .Error { e: .Value } } }
+            let first = materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))
+            if first is .Error { e: .NA } {
+                eval_node(mut h, ast, args[1u64], mut ctx)
+            } else {
+                mark_skipped_branch(mut h, ast, args[1u64], ctx.depth)
+                .Cell { v: first }
+            }
+        }
+        "IFS" => {
+            if args.len < 2u64 || (args.len % 2u64) != 0u64 { return .Cell { v: .Error { e: .Value } } }
+            let i: u64 = 0u64
+            while i < args.len {
+                let cv = materialize_for_cell(mut h, eval_node(mut h, ast, args[i], mut ctx))
+                match calc_func.to_bool(cv) {
+                    .Err(e) => return .Cell { v: .Error { e } }
+                    .Ok(true) => return eval_node(mut h, ast, args[i + 1u64], mut ctx)
+                    .Ok(false) => mark_skipped_branch(mut h, ast, args[i + 1u64], ctx.depth)
+                }
+                i += 2u64
+            }
+            .Cell { v: .Error { e: .NA } }
+        }
+        "SWITCH" => {
+            if args.len < 3u64 { return .Cell { v: .Error { e: .Value } } }
+            let target = materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))
+            let i: u64 = 1u64
+            while i + 1u64 < args.len {
+                let pat = materialize_for_cell(mut h, eval_node(mut h, ast, args[i], mut ctx))
+                if calc_value.excel_compare(target, pat) is .Ok(.Equal) {
+                    return eval_node(mut h, ast, args[i + 1u64], mut ctx)
+                }
+                i += 2u64
+            }
+            if i < args.len { eval_node(mut h, ast, args[i], mut ctx) } else { .Cell { v: .Error { e: .NA } } }
+        }
+        "LET" => {
+            if args.len < 3u64 || (args.len % 2u64) == 0u64 { return .Cell { v: .Error { e: .Value } } }
+            let mark = ctx.scope_names.len()
+            let i: u64 = 0u64
+            while i + 1u64 < args.len {
+                let pname = match ast.nodes[args[i].to_u64()].kind {
+                    .Name { ident, .. } => ident.clone()
+                    _ => { ctx.truncate_scope(mark); return .Cell { v: .Error { e: .Value } } }
+                }
+                let pval = eval_node(mut h, ast, args[i + 1u64], mut ctx)
+                ctx.push_binding(pname, move pval)
+                i += 2u64
+            }
+            let res = eval_node(mut h, ast, args[args.len - 1u64], mut ctx)
+            ctx.truncate_scope(mark)
+            res
+        }
+        "LAMBDA" => {
+            if args.len == 0u64 { return .Cell { v: .Error { e: .Value } } }
+            let params: Vec<str> = []
+            for i in 0u64..(args.len - 1u64) {
+                match ast.nodes[args[i].to_u64()].kind {
+                    .Name { ident, .. } => params.push(ident.clone())
+                    _ => return .Cell { v: .Error { e: .Value } }
+                }
+            }
+            let id = ctx.closures.len().to_u32()
+            let env_names = ctx.scope_names.clone()
+            let env_vals = clone_eval_vals(ctx.scope_vals.view_of())
+            ctx.closures.push(ClosureDef {
+                params,
+                ast: ast.clone(),
+                body_node: args[args.len - 1u64],
+                env_names,
+                env_vals,
+            })
+            .Lambda { id }
+        }
+        "MAKEARRAY" => {
+            if args.len != 3u64 { return .Cell { v: .Error { e: .Value } } }
+            let r = match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))) {
+                .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } }
+            }
+            let c = match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[1u64], mut ctx))) {
+                .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } }
+            }
+            if r <= 0i64 || c <= 0i64 { return .Cell { v: .Error { e: .Value } } }
+            // Review C-20 guard before allocating/iterating!
+            let total = match calc_func.checked_array_cells(r.to_u64(), c.to_u64()) {
+                .Ok(t) => t, .Err(e) => return .Cell { v: .Error { e } }
+            }
+            let lam = eval_node(mut h, ast, args[2u64], mut ctx)
+            let .Lambda { id } = lam else { return .Cell { v: .Error { e: .Value } } }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(total)
+            for rr in 1i64..(r + 1i64) {
+                for cc in 1i64..(c + 1i64) {
+                    let av: [EvalVal] = [.Cell { v: calc_value.val_num(rr.to_f64()) }, .Cell { v: calc_value.val_num(cc.to_f64()) }]
+                    let out = invoke_closure(mut h, mut ctx, id, av)
+                    cells.push(materialize_for_cell(mut h, out))
+                }
+            }
+            .Cell { v: calc_func.make_array(r.to_u32(), c.to_u32(), move cells) }
+        }
+        "MAP" => {
+            if args.len < 2u64 { return .Cell { v: .Error { e: .Value } } }
+            let lam = eval_node(mut h, ast, args[args.len - 1u64], mut ctx)
+            let .Lambda { id } = lam else { return .Cell { v: .Error { e: .Value } } }
+            let mats: Vec<calc_value.CellValue> = []
+            for i in 0u64..(args.len - 1u64) {
+                mats.push(materialize_for_cell(mut h, eval_node(mut h, ast, args[i], mut ctx)))
+            }
+            let (rows, cols) = calc_func.matrix_dims(mats[0u64])
+            if calc_func.checked_array_cells(rows.to_u64(), cols.to_u64()) is .Err(e) {
+                return .Cell { v: .Error { e } }
+            }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rows.to_u64() * cols.to_u64())
+            for r in 0u32..rows {
+                for c in 0u32..cols {
+                    let av: Vec<EvalVal> = Vec.with_capacity<EvalVal>(mats.len())
+                    for mt in mats { av.push(.Cell { v: calc_func.matrix_get(mt, r, c) }) }
+                    cells.push(materialize_for_cell(mut h, invoke_closure(mut h, mut ctx, id, av.view_of())))
+                }
+            }
+            .Cell { v: calc_func.make_array(rows, cols, move cells) }
+        }
+        "REDUCE" => {
+            if args.len != 3u64 { return .Cell { v: .Error { e: .Value } } }
+            let acc = eval_node(mut h, ast, args[0u64], mut ctx)
+            let arr = materialize_for_cell(mut h, eval_node(mut h, ast, args[1u64], mut ctx))
+            let lam = eval_node(mut h, ast, args[2u64], mut ctx)
+            let .Lambda { id } = lam else { return .Cell { v: .Error { e: .Value } } }
+            for item in calc_func.flatten_values(arr) {
+                let av: [EvalVal] = [acc.clone(), .Cell { v: item.clone() }]
+                acc = invoke_closure(mut h, mut ctx, id, av)
+            }
+            acc
+        }
+        "SCAN" => {
+            if args.len != 3u64 { return .Cell { v: .Error { e: .Value } } }
+            let acc = eval_node(mut h, ast, args[0u64], mut ctx)
+            let arr = materialize_for_cell(mut h, eval_node(mut h, ast, args[1u64], mut ctx))
+            let (rows, cols) = calc_func.matrix_dims(arr)
+            let lam = eval_node(mut h, ast, args[2u64], mut ctx)
+            let .Lambda { id } = lam else { return .Cell { v: .Error { e: .Value } } }
+            let items = calc_func.flatten_values(arr)
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(items.len())
+            for item in items {
+                let av: [EvalVal] = [acc.clone(), .Cell { v: item.clone() }]
+                acc = invoke_closure(mut h, mut ctx, id, av)
+                cells.push(materialize_for_cell(mut h, acc.clone()))
+            }
+            .Cell { v: calc_func.make_array(rows, cols, move cells) }
+        }
+        "BYROW" => {
+            if args.len != 2u64 { return .Cell { v: .Error { e: .Value } } }
+            let arr = materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))
+            let (rows, cols) = calc_func.matrix_dims(arr)
+            let lam = eval_node(mut h, ast, args[1u64], mut ctx)
+            let .Lambda { id } = lam else { return .Cell { v: .Error { e: .Value } } }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rows.to_u64())
+            for r in 0u32..rows {
+                let row_cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(cols.to_u64())
+                for c in 0u32..cols { row_cells.push(calc_func.matrix_get(arr, r, c)) }
+                let row_arr = calc_func.make_array(1u32, cols, move row_cells)
+                let av: [EvalVal] = [.Cell { v: row_arr }]
+                cells.push(materialize_for_cell(mut h, invoke_closure(mut h, mut ctx, id, av)))
+            }
+            .Cell { v: calc_func.make_array(rows, 1u32, move cells) }
+        }
+        "BYCOL" => {
+            if args.len != 2u64 { return .Cell { v: .Error { e: .Value } } }
+            let arr = materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))
+            let (rows, cols) = calc_func.matrix_dims(arr)
+            let lam = eval_node(mut h, ast, args[1u64], mut ctx)
+            let .Lambda { id } = lam else { return .Cell { v: .Error { e: .Value } } }
+            let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(cols.to_u64())
+            for c in 0u32..cols {
+                let col_cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(rows.to_u64())
+                for r in 0u32..rows { col_cells.push(calc_func.matrix_get(arr, r, c)) }
+                let col_arr = calc_func.make_array(rows, 1u32, move col_cells)
+                let av: [EvalVal] = [.Cell { v: col_arr }]
+                cells.push(materialize_for_cell(mut h, invoke_closure(mut h, mut ctx, id, av)))
+            }
+            .Cell { v: calc_func.make_array(1u32, cols, move cells) }
+        }
+        // Reference-aware functions
+        "ROW" => {
+            if args.len == 0u64 { return .Cell { v: calc_value.val_num(h.anchor.row().to_f64()) } }
+            let ev = eval_node(mut h, ast, args[0u64], mut ctx)
+            if ev is .Cell { v: .Ref { r } } {
+                if r.first_area() is .Some(a) {
+                    if a.rows() == 1u32 { return .Cell { v: calc_value.val_num(a.top().to_f64()) } }
+                    let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(a.rows().to_u64())
+                    for rr in a.top()..(a.bottom() + 1u32) { cells.push(calc_value.val_num(rr.to_f64())) }
+                    return .Cell { v: calc_func.make_array(a.rows(), 1u32, move cells) }
+                }
+            }
+            .Cell { v: .Error { e: .Value } }
+        }
+        "COLUMN" => {
+            if args.len == 0u64 { return .Cell { v: calc_value.val_num(h.anchor.col().to_f64()) } }
+            let ev = eval_node(mut h, ast, args[0u64], mut ctx)
+            if ev is .Cell { v: .Ref { r } } {
+                if r.first_area() is .Some(a) {
+                    if a.cols() == 1u32 { return .Cell { v: calc_value.val_num(a.left().to_f64()) } }
+                    let cells: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(a.cols().to_u64())
+                    for cc in a.left()..(a.right() + 1u32) { cells.push(calc_value.val_num(cc.to_f64())) }
+                    return .Cell { v: calc_func.make_array(1u32, a.cols(), move cells) }
+                }
+            }
+            .Cell { v: .Error { e: .Value } }
+        }
+        "ISREF" => {
+            if args.len != 1u64 { return .Cell { v: .Error { e: .Value } } }
+            let ev = eval_node(mut h, ast, args[0u64], mut ctx)
+            .Cell { v: calc_value.val_bool(ev is .Cell { v: .Ref { .. } }) }
+        }
+        "AREAS" => {
+            if args.len != 1u64 { return .Cell { v: .Error { e: .Value } } }
+            let ev = eval_node(mut h, ast, args[0u64], mut ctx)
+            match ev {
+                .Cell { v: .Ref { r } } => .Cell { v: calc_value.val_num(r.areas.len().to_f64()) }
+                _ => .Cell { v: .Error { e: .Value } }
+            }
+        }
+        "SHEET" => {
+            if args.len == 0u64 { return .Cell { v: calc_value.val_num((h.anchor.sheet().id + 1u32).to_f64()) } }
+            let ev = eval_node(mut h, ast, args[0u64], mut ctx)
+            if ev is .Cell { v: .Ref { r } } {
+                if r.first_area() is .Some(a) {
+                    return .Cell { v: calc_value.val_num((a.sheet().id + 1u32).to_f64()) }
+                }
+            }
+            let txt = (calc_func.to_text(materialize_for_cell(mut h, ev))).ok() ?? { return .Cell { v: .Error { e: .NA } } }
+            match h.find_sheet(txt) {
+                .Some(id) => .Cell { v: calc_value.val_num((id + 1u32).to_f64()) }
+                .None => .Cell { v: .Error { e: .NA } }
+            }
+        }
+        "SHEETS" => .Cell { v: calc_value.val_num(h.sheets.len().to_f64()) }
+        "FORMULATEXT" => {
+            if args.len != 1u64 { return .Cell { v: .Error { e: .Value } } }
+            let ev = eval_node(mut h, ast, args[0u64], mut ctx)
+            if ev is .Cell { v: .Ref { r } } {
+                if r.first_area() is .Some(a) {
+                    let key = pack_cell_key(a.sheet().id, a.top(), a.left())
+                    if h.formulas.get_cloned(key) is .Some(ft) {
+                        return .Cell { v: calc_value.val_text(ft) }
+                    }
+                    return .Cell { v: .Error { e: .NA } }
+                }
+            }
+            .Cell { v: .Error { e: .NA } }
+        }
+        "OFFSET" => {
+            h.env.volatile_hit = true
+            if args.len < 3u64 || args.len > 5u64 { return .Cell { v: .Error { e: .Value } } }
+            let base = eval_node(mut h, ast, args[0u64], mut ctx)
+            let .Cell { v: .Ref { r } } = base else { return .Cell { v: .Error { e: .Value } } }
+            let .Some(a) = r.first_area() else { return .Cell { v: .Error { e: .Ref } } }
+            let dr = match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[1u64], mut ctx))) { .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } } }
+            let dc = match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[2u64], mut ctx))) { .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } } }
+            let ht = if args.len >= 4u64 { match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[3u64], mut ctx))) { .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } } } } else { a.rows().to_i64() }
+            let wd = if args.len == 5u64 { match calc_func.to_int(materialize_for_cell(mut h, eval_node(mut h, ast, args[4u64], mut ctx))) { .Ok(v) => v, .Err(e) => return .Cell { v: .Error { e } } } } else { a.cols().to_i64() }
+            let nr = a.top().to_i64() + dr
+            let nc = a.left().to_i64() + dc
+            if nr < 1i64 || nc < 1i64 || ht < 1i64 || wd < 1i64 { return .Cell { v: .Error { e: .Ref } } }
+            let br = nr + ht - 1i64
+            let bc = nc + wd - 1i64
+            if br > calc_value.MAX_ROWS.to_i64() || bc > calc_value.MAX_COLUMNS.to_i64() { return .Cell { v: .Error { e: .Ref } } }
+            match try calc_value.GridArea.from_bounds(a.sheet(), nr.to_u32(), nc.to_u32(), br.to_u32(), bc.to_u32()) {
+                .Ok(na) => .Cell { v: .Ref { r: calc_value.CalcRef.single(na) } }
+                .Err(_) => .Cell { v: .Error { e: .Ref } }
+            }
+        }
+        "INDIRECT" => {
+            h.env.volatile_hit = true
+            if args.len < 1u64 || args.len > 2u64 { return .Cell { v: .Error { e: .Value } } }
+            let txt = match calc_func.to_text(materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))) { .Ok(s) => s, .Err(e) => return .Cell { v: .Error { e } } }
+            match parse_address(mut h, txt, false) {
+                .Some(a) => .Cell { v: .Ref { r: calc_value.CalcRef.single(a) } }
+                .None => {
+                    if h.get_name(txt) is .Some(def_text) && h.call_depth < CALL_DEPTH_LIMIT {
+                        h.call_depth += 1u32
+                        let sub = calc_syntax.parse_formula(def_text)
+                        let out = if sub.ok() { let sc = EvalCtx.new(); eval_node(mut h, sub, sub.root, mut sc) } else { .Cell { v: .Error { e: .Ref } } }
+                        h.call_depth -= 1u32
+                        out
+                    } else { .Cell { v: .Error { e: .Ref } } }
+                }
+            }
+        }
+        // Database functions (D*)
+        "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DMAX" | "DMIN" | "DGET" | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => {
+            if args.len != 3u64 { return .Cell { v: .Error { e: .Value } } }
+            let db = materialize_for_cell(mut h, eval_node(mut h, ast, args[0u64], mut ctx))
+            let field = materialize_for_cell(mut h, eval_node(mut h, ast, args[1u64], mut ctx))
+            let crit = materialize_for_cell(mut h, eval_node(mut h, ast, args[2u64], mut ctx))
+            .Cell { v: eval_db_func(u, db, field, crit, mut h.env) }
+        }
+        _ => {
+            let use_clip = is_aggregate_fn(u)
+            let cargs: Vec<calc_value.CellValue> = Vec.with_capacity<calc_value.CellValue>(args.len)
+            for ai in args {
+                let raw = eval_node(mut h, ast, ai, mut ctx)
+                match raw {
+                    .Lambda { .. } => cargs.push(.Error { e: .Calc })
+                    .Cell { v } => {
+                        if use_clip { cargs.push(deref_for_aggregate(mut h, v)) }
+                        else { cargs.push(materialize_for_cell(mut h, .Cell { v })) }
+                    }
+                }
+            }
+            .Cell { v: calc_func.call_function(u, cargs.view_of(), mut h.env) }
+        }
+    }
+}
+
+fn is_special_form(u: str) -> bool {
+    match u {
+        "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "LET" | "LAMBDA" |
+        "MAKEARRAY" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" |
+        "ROW" | "COLUMN" | "ISREF" | "AREAS" | "SHEET" | "SHEETS" | "FORMULATEXT" |
+        "OFFSET" | "INDIRECT" | "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" |
+        "DMAX" | "DMIN" | "DGET" | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => true
+        _ => false
+    }
+}
+
+fn is_aggregate_fn(u: str) -> bool {
+    match u {
+        "SUM" | "AVERAGE" | "AVERAGEA" | "COUNT" | "COUNTA" | "COUNTBLANK" |
+        "COUNTIF" | "COUNTIFS" | "SUMIF" | "SUMIFS" | "AVERAGEIF" |
+        "MIN" | "MINA" | "MAX" | "MAXA" | "MEDIAN" | "PRODUCT" | "SUMSQ" |
+        "VAR" | "VAR.S" | "VARP" | "VAR.P" | "STDEV" | "STDEV.S" | "STDEVP" | "STDEV.P" |
+        "GEOMEAN" | "HARMEAN" | "ROWS" | "COLUMNS" => true
+        _ => false
+    }
+}
+
+fn eval_db_func(name: str, db: calc_value.CellValue, field: calc_value.CellValue, crit: calc_value.CellValue, mut env: calc_func.FuncEnv) -> calc_value.CellValue {
+    let (dr, dc) = calc_func.matrix_dims(db)
+    let (cr, cc) = calc_func.matrix_dims(crit)
+    if dr < 2u32 || cr < 2u32 { return .Error { e: .Value } }
+    // Locate target column by 1-based number or header name (case-insensitive)
+    let col_idx: i64 = -1i64
+    match field {
+        .Number { v } => {
+            let k = v.trunc().to_i64()
+            if k >= 1i64 && k.to_u32() <= dc { col_idx = k - 1i64 }
+        }
+        .Text { s } => {
+            for c in 0u32..dc {
+                let hdr = calc_func.matrix_get(db, 0u32, c).to_display_str()
+                if calc_value.excel_eq_ci(hdr, s) { col_idx = c.to_i64(); break }
+            }
+        }
+        _ => return .Error { e: .Value }
+    }
+    if col_idx < 0i64 { return .Error { e: .Value } }
+    let tcol = col_idx.to_u32()
+    // Map each criteria header column to its database column
+    let crit_cols: Vec<i64> = Vec.with_capacity<i64>(cc.to_u64())
+    for j in 0u32..cc {
+        let ch = calc_func.matrix_get(crit, 0u32, j).to_display_str()
+        let found: i64 = -1i64
+        for c in 0u32..dc {
+            if calc_value.excel_eq_ci(calc_func.matrix_get(db, 0u32, c).to_display_str(), ch) {
+                found = c.to_i64(); break
+            }
+        }
+        crit_cols.push(found)
+    }
+    let matched_vals: Vec<calc_value.CellValue> = []
+    for r in 1u32..dr {
+        // OR across criteria rows 1..cr, AND across criteria cols 0..cc
+        let row_ok = false
+        for cr_i in 1u32..cr {
+            let all_ok = true
+            for cc_j in 0u32..cc {
+                let cval = calc_func.matrix_get(crit, cr_i, cc_j)
+                if cval.is_empty() { continue }
+                let dcol = crit_cols[cc_j.to_u64()]
+                if dcol < 0i64 { all_ok = false; break }
+                if !calc_func.criteria_matches(calc_func.matrix_get(db, r, dcol.to_u32()), cval) {
+                    all_ok = false; break
+                }
+            }
+            if all_ok { row_ok = true; break }
+        }
+        if row_ok {
+            matched_vals.push(calc_func.matrix_get(db, r, tcol))
+        }
+    }
+    if name == "DGET" {
+        if matched_vals.len() == 0u64 { return .Error { e: .Value } }
+        if matched_vals.len() > 1u64 { return .Error { e: .Num } }
+        return matched_vals[0u64].clone()
+    }
+    if matched_vals.len() == 0u64 {
+        return match name {
+            "DSUM" | "DCOUNT" | "DCOUNTA" | "DMAX" | "DMIN" | "DPRODUCT" => calc_value.val_num(0.0)
+            _ => .Error { e: .Div0 }
+        }
+    }
+    let n = matched_vals.len().to_u32()
+    let arr = calc_func.make_array(n, 1u32, move matched_vals)
+    let fn_name = match name {
+        "DSUM" => "SUM"
+        "DAVERAGE" => "AVERAGE"
+        "DCOUNT" => "COUNT"
+        "DCOUNTA" => "COUNTA"
+        "DMAX" => "MAX"
+        "DMIN" => "MIN"
+        "DPRODUCT" => "PRODUCT"
+        "DSTDEV" => "STDEV.S"
+        "DSTDEVP" => "STDEV.P"
+        "DVAR" => "VAR.S"
+        "DVARP" => "VAR.P"
+        _ => return .Error { e: .Value }
+    }
+    calc_func.call_function(fn_name, [arr], mut env)
+}

@@ -1,0 +1,233 @@
+namespace calc_security
+
+/// Uniform macro execution policy across ALL macro-capable workbook formats
+/// (`.xlsm`, `.xlsb`, `.xltm`, `.xlam`, `.xls`, `.xla` — Review C-01).
+@derive(Copy, Eq, Hash, Show)
+pub enum MacroSecurity {
+    /// Never load or execute macros.
+    Off
+    /// Allow macros only with guarded HAL (no ambient filesystem, net, shell, or COM escape).
+    Guarded
+    /// Full macro host permissions (explicit owner opt-in only).
+    Unguarded
+}
+
+/// Mark-of-the-Web provenance across Windows (`Zone.Identifier`) and macOS (`com.apple.quarantine`).
+@derive(Eq, Show)
+pub enum MarkOfTheWeb {
+    None
+    ZoneIdentifier { zone_id: u32 }
+    AppleQuarantine { raw: str }
+}
+
+pub fn MarkOfTheWeb.is_untrusted(m: MarkOfTheWeb) -> bool {
+    match m {
+        .None => false
+        .ZoneIdentifier { zone_id } => zone_id >= 3u32 // Internet (3) or Restricted (4)
+        .AppleQuarantine { raw } => !raw.trim().is_empty()
+    }
+}
+
+/// Checks whether a filename extension can carry VBA/XLM macro content (case-insensitive).
+pub fn is_macro_capable_ext(path: str) -> bool {
+    let ext = file_ext_lower(path)
+    match ext {
+        "xlsm" | "xlsb" | "xltm" | "xlam" | "xls" | "xla" | "xlt" => true
+        _ => false
+    }
+}
+
+/// Effective macro permission combining host policy, file payload, and Mark-of-the-Web.
+pub fn effective_macro_policy(policy: MacroSecurity, has_vba: bool, motw: MarkOfTheWeb) -> MacroSecurity {
+    if !has_vba { return .Off }
+    if motw.is_untrusted() { return .Off }
+    policy
+}
+
+/// Centralized resource budgets enforced BEFORE inflating/iterating/allocating untrusted documents.
+@derive(Copy, Eq, Show)
+pub struct LoadBudgets {
+    pub max_archive_bytes: u64
+    pub max_entries: u64
+    pub max_entry_bytes: u64
+    pub max_inflated_bytes: u64
+    /// Review C-15: cap OOXML Agile Encryption `spinCount` (default 1,000,000).
+    pub max_spin_count: u64
+    /// Review C-16: cap `<xdr:row>` drawing anchors to Excel's row grid (1,048,576).
+    pub max_drawing_row: u32
+    pub max_drawing_col: u32
+    pub max_xml_depth: u32
+    pub max_cfb_chain_steps: u64
+}
+
+pub fn LoadBudgets.default() -> LoadBudgets {
+    LoadBudgets {
+        max_archive_bytes: 134_217_728u64,  // 128 MiB
+        max_entries: 16_384u64,
+        max_entry_bytes: 67_108_864u64,     // 64 MiB
+        max_inflated_bytes: 134_217_728u64, // 128 MiB
+        max_spin_count: 1_000_000u64,       // Review C-15
+        max_drawing_row: 1_048_576u32,      // Review C-16
+        max_drawing_col: 16_384u32,
+        max_xml_depth: 256u32,
+        max_cfb_chain_steps: 262_144u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SecurityError {
+    DisallowedUrlScheme
+    ControlCharInUrl
+    PathTraversal
+    SpinCountExceeded { got: u64, max: u64 }
+    DrawingAnchorOutOfBounds { row: u32, col: u32 }
+    UntrustedMacroBlocked
+    BudgetExceeded
+}
+
+/// Validates hyperlink/external URLs (Review C-07 / C-12):
+/// allows ONLY `https://`, `http://`, and `mailto:` with no ASCII control chars.
+pub fn validate_url(url: str) -> Result<str, SecurityError> {
+    let trimmed = url.trim()
+    let b: [u8] = trimmed
+    for ch in b {
+        if ch < 32u8 || ch == 127u8 { return .Err(.ControlCharInUrl) }
+    }
+    let lc = ascii_lower(trimmed)
+    if lc.starts_with("https://") || lc.starts_with("http://") || lc.starts_with("mailto:") {
+        return .Ok(trimmed.clone())
+    }
+    .Err(.DisallowedUrlScheme)
+}
+
+/// Rejects absolute paths, drive letters (`C:`), NUL bytes, backslashes escaping, and `..` segments.
+pub fn validate_relative_path(path: str) -> Result<str, SecurityError> {
+    let b: [u8] = path
+    if b.len == 0u64 { return .Err(.PathTraversal) }
+    if b[0u64] == 47u8 || b[0u64] == 92u8 { return .Err(.PathTraversal) }
+    for ch in b {
+        if ch == 0u8 { return .Err(.PathTraversal) }
+    }
+    // Windows drive prefix check: `X:`
+    if b.len >= 2u64 && b[1u64] == 58u8 && ((b[0u64] >= 65u8 && b[0u64] <= 90u8) || (b[0u64] >= 97u8 && b[0u64] <= 122u8)) {
+        return .Err(.PathTraversal)
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        let is_sep = i == b.len || b[i] == 47u8 || b[i] == 92u8
+        if is_sep {
+            let slen = i - seg_start
+            if slen == 2u64 && b[seg_start] == 46u8 && b[seg_start + 1u64] == 46u8 {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(path.clone())
+}
+
+/// Checks OOXML Agile Encryption `spinCount` against budget before PBKDF2 loop (Review C-15).
+pub fn check_spin_count(spin_count: u64, budgets: LoadBudgets) -> Result<u64, SecurityError> {
+    if spin_count > budgets.max_spin_count {
+        return .Err(.SpinCountExceeded { got: spin_count, max: budgets.max_spin_count })
+    }
+    .Ok(spin_count)
+}
+
+/// Checks drawing anchor `(row, col)` (0-based or 1-based) against worksheet bounds (Review C-16).
+pub fn check_drawing_anchor(row: u64, col: u64, budgets: LoadBudgets) -> Result<(u32, u32), SecurityError> {
+    if row >= budgets.max_drawing_row.to_u64() || col >= budgets.max_drawing_col.to_u64() {
+        let rr = if row > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { row.to_u32() }
+        let cc = if col > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { col.to_u32() }
+        return .Err(.DrawingAnchorOutOfBounds { row: rr, col: cc })
+    }
+    .Ok((row.to_u32(), col.to_u32()))
+}
+
+/// Normalizes macOS symlink aliases (`/tmp` -> `/private/tmp`, `/var` -> `/private/var`) and
+/// strips trailing slashes for canonical path equality checks (Mac PR #1).
+pub fn normalize_mac_path(path: str) -> str {
+    let p = path.trim()
+    let out = if p.starts_with("/tmp/") || p == "/tmp" {
+        "/private${p}"
+    } else if p.starts_with("/var/") || p == "/var" {
+        "/private${p}"
+    } else if p.starts_with("/etc/") || p == "/etc" {
+        "/private${p}"
+    } else {
+        p.clone()
+    }
+    let b: [u8] = out
+    let end = b.len
+    while end > 1u64 && b[end - 1u64] == 47u8 { end -= 1u64 }
+    if end == b.len { return out }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    buf.push_bytes(b[0u64..end])
+    (try buf.to_str()).ok() ?? out
+}
+
+pub fn canonical_path_eq(a: str, b: str) -> bool {
+    normalize_mac_path(a) == normalize_mac_path(b)
+}
+
+/// Parses a macOS `com.apple.quarantine` xattr value (non-empty semicolon-delimited flags).
+pub fn parse_apple_quarantine(xattr_val: str) -> MarkOfTheWeb {
+    let t = xattr_val.trim()
+    if t.is_empty() { .None } else { .AppleQuarantine { raw: t.clone() } }
+}
+
+/// Parses a Windows `Zone.Identifier` ADS body for `ZoneId=N`.
+pub fn parse_zone_identifier(ini_body: str) -> MarkOfTheWeb {
+    let b: [u8] = ini_body
+    let st: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        if i == b.len || b[i] == 10u8 {
+            let line_buf = std.bytes.Bytes.with_capacity(i - st)
+            line_buf.push_bytes(b[st..i])
+            let line = ((try line_buf.to_str()).ok() ?? "").trim()
+            let lc = ascii_lower(line)
+            if lc.starts_with("zoneid=") {
+                let nb: [u8] = line
+                let num_buf = std.bytes.Bytes.with_capacity(nb.len - 7u64)
+                num_buf.push_bytes(nb[7u64..nb.len])
+                let ns = (try num_buf.to_str()).ok() ?? ""
+                let z = std.num.parse_u32(ns.trim()) catch { _ => 0u32 }
+                return .ZoneIdentifier { zone_id: z }
+            }
+            st = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn file_ext_lower(path: str) -> str {
+    let b: [u8] = path
+    let dot: i64 = -1i64
+    let i = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 47u8 || b[i] == 92u8 { break }
+        if b[i] == 46u8 { dot = i.to_i64(); break }
+    }
+    if dot < 0i64 || dot.to_u64() + 1u64 >= b.len { return "" }
+    let start = dot.to_u64() + 1u64
+    let buf = std.bytes.Bytes.with_capacity(b.len - start)
+    for k in start..b.len {
+        let ch = b[k]
+        buf.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for ch in b {
+        out.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}

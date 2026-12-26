@@ -1,0 +1,62 @@
+namespace calc_func
+
+test "math, soft87 parity, PR-4A geomean overflow, and C-20 sequence bound" {
+    let env = FuncEnv.default()
+    let s = call_function("SUM", [calc_value.val_num(10.0), calc_value.val_num(32.5)], mut env)
+    if s is .Number { v } { assert v == 42.5 } else { assert false }
+    // Bit-exact x87 EXP(1.0) via calc_soft87
+    let e1 = call_function("EXP", [calc_value.val_num(1.0)], mut env)
+    if e1 is .Number { v } {
+        assert v == calc_soft87.excel_exp(1.0, .Amd)
+    } else { assert false }
+    // PR-4A: GEOMEAN on large equal values computes in log-space without spurious overflow
+    let huge = call_function("GEOMEAN", [calc_value.val_num(1.0e308), calc_value.val_num(1.0e308)], mut env)
+    assert huge is .Number { .. }
+    // C-20: SEQUENCE requesting > GENERATED_CELL_LIMIT fails closed with #CALC!
+    let too_big = call_function("SEQUENCE", [calc_value.val_num(100000.0), calc_value.val_num(1000.0)], mut env)
+    assert too_big is .Error { e: .Calc }
+    // Matrix inverse & determinant
+    let mat = make_f64_array(2u32, 2u32, [4.0, 7.0, 2.0, 6.0])
+    let det = call_function("MDETERM", [mat.clone()], mut env)
+    if det is .Number { v } { assert (v - 10.0).abs() < 1.0e-12 } else { assert false }
+    let inv = call_function("MINVERSE", [mat], mut env)
+    assert inv is .Array { .. }
+}
+
+test "lookup, dynamic arrays, wildcards, and stats" {
+    let env = FuncEnv.default()
+    let keys = make_array(3u32, 1u32, [calc_value.val_text("Alpha"), calc_value.val_text("Beta"), calc_value.val_text("Gamma")])
+    let vals = make_f64_array(3u32, 1u32, [10.0, 20.0, 30.0])
+    let xl = call_function("XLOOKUP", [calc_value.val_text("beta"), keys.clone(), vals.clone()], mut env)
+    if xl is .Number { v } { assert v == 20.0 } else { assert false }
+    let cf = call_function("COUNTIF", [keys, calc_value.val_text("*a")], mut env)
+    if cf is .Number { v } { assert v == 3.0 } else { assert false }
+    let ninv = call_function("NORM.S.INV", [calc_value.val_num(0.975)], mut env)
+    if ninv is .Number { v } { assert (v - 1.959963984540054).abs() < 1.0e-6 } else { assert false }
+}
+
+test "utf16 text, bounded regex, XXE-safe filterxml, and financial" {
+    let env = FuncEnv.default()
+    // Surrogate pair 😀 is 2 UTF-16 code units
+    let ln = call_function("LEN", [calc_value.val_text("a😀b")], mut env)
+    if ln is .Number { v } { assert v == 4.0 } else { assert false }
+    // Regex via pure-Blood pkg/regex
+    let rt = call_function("REGEXTEST", [calc_value.val_text("order-42"), calc_value.val_text("^order-[0-9]+$$")], mut env)
+    assert rt is .Bool { b: true }
+    let re = call_function("REGEXEXTRACT", [calc_value.val_text("abc 123 def"), calc_value.val_text("[0-9]+")], mut env)
+    assert re is .Text { s: "123" }
+    // FILTERXML via pure-Blood pkg/xml (DTD entity stays literal, never expanded -> zero XXE!)
+    let doc = "<!DOCTYPE r [<!ENTITY x \"SECRET\">]><r><i>hello</i><i>&x;</i></r>"
+    let fx = call_function("FILTERXML", [calc_value.val_text(doc), calc_value.val_text("//i")], mut env)
+    if fx is .Array { arr } {
+        assert arr.rows == 2u32
+        assert arr.cells[0u64] is .Text { s: "hello" }
+        assert arr.cells[1u64] is .Text { s: "&x;" }
+    } else { assert false }
+    // PMT(-100000, 360, 0.06/12)
+    let pmt = call_function("PMT", [calc_value.val_num(0.06 / 12.0), calc_value.val_num(360.0), calc_value.val_num(100000.0)], mut env)
+    if pmt is .Number { v } { assert (v + 599.550525152757).abs() < 1.0e-6 } else { assert false }
+    // Honest NotModeled refusal for recognized unmodeled Excel built-in
+    let nm = call_function("CUBEVALUE", [calc_value.val_text("conn")], mut env)
+    assert nm is .NotModeled { .. }
+}
