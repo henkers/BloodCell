@@ -30,7 +30,7 @@ fn run_bench() needs { std.sys.Clock, std.sys.Stdio, calc_vba_jit.JitMem } {
     let recalc_ms = (t2 - t1).to_f64() / 1_000_000.0
     println("dag_10k_cells: build_ms=${build_ms} recalc_ms=${recalc_ms} E2000=${end_v}")
 
-    // 2. CalcVBA VM3 vs Blood-native x86-64 JIT speedup (`SumTo(50000)`)
+    // 2. CalcVBA VM3 vs Blood-native JIT speedup (`SumTo(50000)`)
     let vba_src = "Option Explicit\r\nFunction SumTo(ByVal n As Long) As Long\r\n  Dim i As Long, t As Long\r\n  t = 0\r\n  For i = 1 To n\r\n    t = t + i\r\n  Next i\r\n  SumTo = t\r\nEnd Function\r\n"
     let mod_ast = calc_vba_syntax.parse_module("Bench", vba_src).ok() ?? { println("vba parse failed"); return }
     let procs = calc_vba_ir.bind_module(mod_ast).ok() ?? { println("vba bind failed"); return }

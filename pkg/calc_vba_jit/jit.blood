@@ -1,10 +1,11 @@
 namespace calc_vba_jit
 
 // Blood-native VBA JIT compiler lowering numeric/loop/branch `VbaProcIr` bytecode directly
-// to executable x86-64 machine code in an owned W^X arena (`mmap` RW -> `mprotect` RX -> `munmap`).
+// to executable x86-64 or ARM64 machine code (whichever this process runs) in an owned W^X arena (`mmap` RW -> `mprotect` RX -> `munmap`).
 // Strict parity contract: unsupported opcodes return `Err(JitError.UnsupportedInstr)` — NEVER silent fallback!
 
 extern service JitMem {
+    fn arch() -> i32 = "bc_jit_arch"
     fn alloc(code: [u8]) -> Option<std.ffi.Ptr<u8>> = "bc_jit_alloc"
     fn call_i64(handle: Option<std.ffi.Ptr<u8>>, arg0: i64, arg1: i64) -> i64 = "bc_jit_call_i64"
     fn free_arena(handle: Option<std.ffi.Ptr<u8>>) = "bc_jit_free"
@@ -18,12 +19,20 @@ pub enum JitError {
     LabelError
     StackUnderflow
     EmptyCode
+    UnsupportedArch
+}
+
+/// Native instruction set a procedure was compiled for.
+@derive(Copy, Eq, Show)
+pub enum JitArch {
+    X64
+    Arm64
 }
 
 pub struct CompiledProc {
     pub name: str
-    pub x64_bytes: Vec<u8>
-    pub arm64_bytes: Vec<u8>
+    pub arch: JitArch
+    pub code: Vec<u8>
     handle: Option<std.ffi.Ptr<u8>>
     freed: bool
 }
@@ -167,21 +176,25 @@ pub fn compile_to_x64_bytes(proc: calc_vba_ir.VbaProcIr) -> Result<Vec<u8>, JitE
     }
 }
 
-/// Emits a small reference ARM64 prolog/kernel sequence for cross-target AOT validation.
-pub fn emit_arm64_stub(val: u16) -> Vec<u8> {
-    let a = Arm64Buf.new()
-    a.movz_x(0u32, val)
-    a.ret()
-    a.to_bytes()
+/// The JIT backend for this process, or `None` when there is none.
+pub fn native_arch() -> Option<JitArch> needs { JitMem } {
+    match JitMem.arch() {
+        1i32 => .Some(.X64)
+        2i32 => .Some(.Arm64)
+        _ => .None
+    }
 }
 
-/// Compiles and maps executable x86-64 machine code into an owned W^X arena (Review C-35 fix).
+/// Compiles for this process's CPU and maps the code into an owned W^X arena (Review C-35 fix).
 pub fn compile_jit(proc: calc_vba_ir.VbaProcIr) -> Result<CompiledProc, JitError> needs { JitMem } {
-    let x64 = compile_to_x64_bytes(proc)?
-    let arm = emit_arm64_stub(0u16)
-    let h = JitMem.alloc(x64.view_of())
+    let arch = native_arch() ?? { return .Err(.UnsupportedArch) }
+    let code = match arch {
+        .X64 => compile_to_x64_bytes(proc)?
+        .Arm64 => compile_to_arm64_bytes(proc)?
+    }
+    let h = JitMem.alloc(code.view_of())
     if h is .None { return .Err(.ArenaAllocFailed) }
-    .Ok(CompiledProc { name: proc.name.clone(), x64_bytes: x64, arm64_bytes: arm, handle: h, freed: false })
+    .Ok(CompiledProc { name: proc.name.clone(), arch, code, handle: h, freed: false })
 }
 
 pub fn CompiledProc.call_i64(p: CompiledProc, arg0: i64, arg1: i64) -> i64 needs { JitMem } {

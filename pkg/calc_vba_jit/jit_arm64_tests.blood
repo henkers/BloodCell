@@ -1,0 +1,122 @@
+namespace calc_vba_jit
+
+fn bind_first(src: str) -> Option<calc_vba_ir.VbaProcIr> {
+    let m = calc_vba_syntax.parse_module("M", src).ok() ?? { return .None }
+    let procs = calc_vba_ir.bind_module(m).ok() ?? { return .None }
+    .Some(procs[0u64].clone())
+}
+
+/// Runs `F(a, b)` in both VM3 and the native JIT and requires the same answer.
+fn same_as_vm(body: str, a: i64, b: i64) -> bool needs { JitMem } {
+    let src = "Function F(ByVal a As Long, ByVal b As Long) As Long\r\n${body}\r\nEnd Function\r\n"
+    let proc = bind_first(src) ?? { return false }
+    let vm = calc_vba_vm.run_proc_i64([proc.clone()], "F", [.LongLong { i: a }, .LongLong { i: b }])
+    let want = vm.ok() ?? { return false }
+    let compiled = compile_jit(proc).ok() ?? { return false }
+    let got = compiled.call_i64(a, b)
+    compiled.free()
+    got == want
+}
+
+test "ARM64 encoder matches Apple's assembler" {
+    let b = Arm64Buf.new()
+    b.prologue(0x1210u32)
+    b.store_slot(1u32, 1u32)
+    b.load_slot(0u32, 3u32)
+    b.and_x(0u32, 0u32, 1u32)
+    b.orr_x(0u32, 0u32, 1u32)
+    b.eor_x(0u32, 0u32, 1u32)
+    b.neg_x(0u32, 0u32)
+    b.mvn_x(0u32, 0u32)
+    b.sdiv_x(2u32, 0u32, 1u32)
+    b.msub_x(0u32, 2u32, 1u32, 0u32)
+    b.csel_x(0u32, 31u32, 0u32, .Eq)
+    b.cmp_x(0u32, 1u32)
+    b.csetm_x(0u32, .Eq)
+    b.csetm_x(0u32, .Lt)
+    b.mov_imm64(0u32, -5i64)
+    b.epilogue()
+    let want: Vec<u32> = [
+        0xA9BF7BFDu32, 0x910003FDu32, 0xD14007FFu32, 0xD10843FFu32,
+        0xF90007E1u32, 0xF9400FE0u32, 0x8A010000u32, 0xAA010000u32, 0xCA010000u32,
+        0xCB0003E0u32, 0xAA2003E0u32, 0x9AC10C02u32, 0x9B018040u32, 0x9A8003E0u32,
+        0xEB01001Fu32, 0xDA9F13E0u32, 0xDA9FA3E0u32, 0x92800080u32,
+        0x910003BFu32, 0xA8C17BFDu32, 0xD65F03C0u32,
+    ]
+    assert b.words == want
+}
+
+test "ARM64 branches resolve in both directions and refuse bad targets" {
+    let b = Arm64Buf.new()
+    let top = b.new_label()
+    let end = b.new_label()
+    b.bind(top)
+    b.jmp(top)
+    b.cbz_x(0u32, top)
+    b.cbnz_x(0u32, end)
+    b.bind(end)
+    assert b.finish() is .Ok(_)
+    assert b.words == [0x14000000u32, 0xB4FFFFE0u32, 0xB5000020u32]
+
+    let unbound = Arm64Buf.new()
+    let l = unbound.new_label()
+    unbound.jmp(l)
+    assert unbound.finish() is .Err(_)
+
+    let far = Arm64Buf.new()
+    let fl = far.new_label()
+    far.cbz_x(0u32, fl)
+    for _ in 0u32..0x40000u32 { far.ret() }
+    far.bind(fl)
+    assert far.finish() is .Err(_)
+}
+
+test "ARM64 JIT agrees with VM3" {
+    provide { JitMem } {
+        if !(native_arch() is .Some(.Arm64)) { return }
+        let pairs: Vec<(i64, i64)> = [(7i64, 3i64), (-7i64, 3i64), (7i64, -3i64), (-7i64, -3i64), (0i64, 5i64), (5i64, 5i64), (4294967296i64, 65537i64)]
+        let bodies: Vec<str> = [
+            "F = a + b", "F = a - b", "F = a * b", "F = a \\ b", "F = a Mod b", "F = -a",
+            "F = a And b", "F = a Or b", "F = a Xor b", "F = Not a",
+            "F = (a = b)", "F = (a <> b)", "F = (a < b)", "F = (a <= b)", "F = (a > b)", "F = (a >= b)",
+            "F = Not (a = b)", "F = (a < b) Xor True",
+            "If Not (a = b) Then\r\nF = 1\r\nElse\r\nF = 2\r\nEnd If",
+            "If a > b Then\r\nF = 1\r\nExit Function\r\nElseIf a = b Then\r\nF = 2\r\nElse\r\nF = 3\r\nEnd If\r\nF = F + 10",
+            "Dim z As Long\r\nF = z + a",
+            "F = 1311768467463790320 - a",
+            "F = -1311768467463790320 + a",
+            "F = 65536 + a",
+            "F = 2.0 + a",
+            "Dim i As Long, t As Long\r\nFor i = 10 To 1 Step -3\r\nt = t * 2 + i\r\nNext i\r\nF = t",
+            "Dim i As Long, j As Long\r\nFor i = 1 To 5\r\nFor j = 1 To 5\r\nIf j = 3 Then\r\nExit For\r\nEnd If\r\nF = F + i * j\r\nNext j\r\nNext i",
+            "Dim n As Long\r\nn = 5\r\nDo While n > 0\r\nF = F + n\r\nn = n - 1\r\nLoop",
+            "Select Case a\r\nCase 7, 5\r\nF = 100\r\nCase 0\r\nF = 200\r\nCase Else\r\nF = 300\r\nEnd Select",
+        ]
+        for body in bodies {
+            for p in pairs {
+                let same = same_as_vm(body, p.0, p.1)
+                if !same { let _ = dbg("${body} a=${p.0} b=${p.1}") }
+                assert same
+            }
+        }
+    }
+}
+
+test "ARM64 JIT refuses what it cannot run exactly" {
+    let frac = bind_first("Function F() As Long\r\nF = 1.5 * 2\r\nEnd Function\r\n") ?? { assert false; return }
+    assert compile_to_arm64_bytes(frac) is .Err(.UnsupportedInstr)
+    let div = bind_first("Function F(ByVal a As Long) As Long\r\nF = a / 2\r\nEnd Function\r\n") ?? { assert false; return }
+    assert compile_to_arm64_bytes(div) is .Err(.UnsupportedInstr)
+    let three = bind_first("Function F(ByVal a As Long, ByVal b As Long, ByVal c As Long) As Long\r\nF = a\r\nEnd Function\r\n") ?? { assert false; return }
+    assert compile_to_arm64_bytes(three) is .Err(.TooManyParams)
+
+    // Paths that disagree on operand-stack depth, underflow, and overflow of the fixed frame.
+    let p = frac.clone()
+    p.code = [.LoadConst { val: .Int { i: 1i64 } }, .JumpIfTrue { target: 3u32 }, .LoadConst { val: .Int { i: 2i64 } }, .Return { has_val: false }]
+    assert compile_to_arm64_bytes(p) is .Err(.UnsupportedInstr)
+    p.code = [.Add]
+    assert compile_to_arm64_bytes(p) is .Err(.StackUnderflow)
+    p.code = []
+    for _ in 0u32..65u32 { p.code.push(.LoadConst { val: .Int { i: 1i64 } }) }
+    assert compile_to_arm64_bytes(p) is .Err(.UnsupportedInstr)
+}

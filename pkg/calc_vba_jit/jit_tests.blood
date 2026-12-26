@@ -1,6 +1,6 @@
 namespace calc_vba_jit
 
-test "JIT executes SumTo on x86-64 with exact VM3 parity, strict no-fallback, and W^X cleanup" {
+test "JIT executes SumTo natively with exact VM3 parity, strict no-fallback, and W^X cleanup" {
     let src = "Option Explicit\r\nFunction SumTo(ByVal n As Long) As Long\r\n  Dim i As Long, t As Long\r\n  t = 0\r\n  For i = 1 To n\r\n    t = t + i\r\n  Next i\r\n  SumTo = t\r\nEnd Function\r\nFunction BadStr() As String\r\n  BadStr = \"hello\"\r\nEnd Function\r\n"
     let m = calc_vba_syntax.parse_module("M", src).ok() ?? { assert false; return }
     let procs = calc_vba_ir.bind_module(m).ok() ?? { assert false; return }
@@ -9,6 +9,7 @@ test "JIT executes SumTo on x86-64 with exact VM3 parity, strict no-fallback, an
 
     // Strict parity contract: string proc MUST refuse JIT (never silently fall back to VM3).
     assert compile_to_x64_bytes(str_proc) is .Err(.UnsupportedInstr)
+    assert compile_to_arm64_bytes(str_proc) is .Err(.UnsupportedInstr)
 
     // Parity across inputs against VM3
     let vm_res = calc_vba_vm.run_proc_i64(procs.view_of(), "SumTo", [.LongLong { i: 1000i64 }])
@@ -22,10 +23,11 @@ test "JIT executes SumTo on x86-64 with exact VM3 parity, strict no-fallback, an
         assert compiled.call_i64(10000i64, 0i64) == 50005000i64
 
         // Validate AOT object emission through Blood's `pkg/binfmt` parsers!
-        assert verify_aot_formats(compiled.x64_bytes.view_of())
-        let arm_stub = emit_arm64_stub(42u16)
-        assert binfmt.parse_elf64(emit_elf64_object(arm_stub.view_of(), true).view_of()) is .Some(_)
-        assert binfmt.parse_macho64(emit_macho64_object(arm_stub.view_of(), true).view_of()) is .Some(_)
+        let x64 = compile_to_x64_bytes(sum_proc).ok() ?? { assert false; return }
+        assert verify_aot_formats(x64.view_of())
+        let arm = compile_to_arm64_bytes(sum_proc).ok() ?? { assert false; return }
+        assert binfmt.parse_elf64(emit_elf64_object(arm.view_of(), true).view_of()) is .Some(_)
+        assert binfmt.parse_macho64(emit_macho64_object(arm.view_of(), true).view_of()) is .Some(_)
 
         // Explicit W^X free (eliminates Review C-35 Box::leak)
         compiled.free()

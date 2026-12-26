@@ -1,4 +1,4 @@
-/// `calc_vba_jit`: Blood-native x86-64 (+ ARM64 encoder) JIT compiler for VM3 bytecode,
+/// `calc_vba_jit`: Blood-native x86-64 and ARM64 JIT compiler for VM3 bytecode,
 /// backed by an owned W^X arena (`mmap` RW -> `mprotect` RX -> `munmap`, eliminating Review C-35
 /// `Box::leak`), plus `pkg/binfmt`-verified ELF64 / PE32+ / Mach-O 64 AOT object emission.
 /// Strict parity contract: NEVER falls back silently to VM3 on unsupported opcodes.

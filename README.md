@@ -31,7 +31,7 @@ Clean-sheet, MIT-licensed re-implementation of the **DNA Calc** Excel-compatible
 | `pkg/calc_vba_syntax` | Depth-bounded VBA lexer/parser + `vbaProject.bin` extractor (reuses `calc_doc` CFB/OVBA) |
 | `pkg/calc_vba_ir` | `Option Explicit` binder, typed VM3 bytecode IR, structural verifier |
 | `pkg/calc_vba_vm` | `Variant`, stdlib + `pkg/regex`, sandboxed `VbaHal`, explicit cooperative parking (eliminates `corosensei` UB, C-27) |
-| `pkg/calc_vba_jit` | Blood-native x86-64 (+ ARM64 encoder) JIT over owned W^X arena (`mmap`/`mprotect`/`munmap`, C-35) + `pkg/binfmt`-verified ELF64/Mach-O 64/PE32+ AOT |
+| `pkg/calc_vba_jit` | Blood-native x86-64 and ARM64 JIT (selected per process) over owned W^X arena (`mmap`/`mprotect`/`munmap`, C-35) + `pkg/binfmt`-verified ELF64/Mach-O 64/PE32+ AOT |
 | `pkg/calc_vba_com` | Lock-free `IDispatch` bridge (C-28) + DAP/LSP framing with `0o700`/bearer-token checks (C-06) |
 | `pkg/calc_forms` | Cycle/depth-safe `FormScene`, 32-bit PNG IHDR bounds, MS-OFORMS codec, safe VBA event codegen |
 | `pkg/calc_addins` | Variadic `Excel12`/`XLOPER12` C shim + `dlopen`/`dyld`/Win32 loader, C-13 `InPlace` refusal, C-03 surrogate RPC, honest `JsAddinHost` seam |

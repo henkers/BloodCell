@@ -1,0 +1,172 @@
+namespace calc_vba_jit
+
+// ARM64 lowering of numeric/loop/branch `VbaProcIr` bytecode, covering the same opcodes as
+// `compile_to_x64_bytes`. Frame: `[sp + 0..locals_n)` holds locals, then the operand stack.
+// Only the caller-saved X0-X2 are used, and generated code makes no calls.
+//
+// Values follow VM3: True is -1 (so bitwise `Not`/`And`/`Or`/`Xor` also work on Booleans),
+// and unassigned locals start at 0 (Empty).
+
+const A64_STACK_SLOTS: u32 = 64u32
+
+/// Integer image of a constant, or `None` if the integer-only JIT cannot represent it exactly.
+fn const_as_i64(val: calc_vba_ir.VbaConst) -> Option<i64> {
+    match val {
+        .Int { i } => .Some(i)
+        .Bool { b } => .Some(if b { -1i64 } else { 0i64 })
+        .Empty | .Null | .Nothing => .Some(0i64)
+        .Float { f } => {
+            // Fractions (and anything past 2^53) would silently change the result.
+            if f.is_finite() && f.abs() <= 9007199254740992.0 && f.to_i64().to_f64() == f { .Some(f.to_i64()) } else { .None }
+        }
+        .Text { .. } => .None
+    }
+}
+
+/// Records the operand-stack depth at a branch target. Every path into an instruction must
+/// agree on it, because stack positions are fixed frame slots.
+fn merge_depth(mut depths: Vec<i64>, target: u32, sp: u32) -> bool {
+    let t = target.to_u64()
+    if depths[t] < 0i64 { depths[t] = sp.to_i64() }
+    depths[t] == sp.to_i64()
+}
+
+/// Compiles `VbaProcIr` to ARM64 bytes without mapping executable memory (safe on any arch / WASM32).
+pub fn compile_to_arm64_bytes(proc: calc_vba_ir.VbaProcIr) -> Result<Vec<u8>, JitError> {
+    if proc.code.len() == 0u64 { return .Err(.EmptyCode) }
+    if proc.param_count > 2u32 { return .Err(.TooManyParams) }
+    if calc_vba_ir.verify_proc(proc) is .Err(_) { return .Err(.LabelError) }
+    let locals_n = proc.local_names.len().to_u32()
+    if locals_n > ARM64_MAX_SLOTS - A64_STACK_SLOTS { return .Err(.UnsupportedInstr) }
+    if proc.param_count > locals_n { return .Err(.LabelError) }
+    let frame_bytes = (((locals_n + A64_STACK_SLOTS) * 8u32 + 15u32) / 16u32) * 16u32
+
+    let buf = Arm64Buf.new()
+    buf.prologue(frame_bytes)
+    for slot in 0u32..locals_n {
+        buf.store_slot(if slot < proc.param_count { slot } else { XZR }, slot)
+    }
+
+    let pc_labels: Vec<u32> = []
+    let depths: Vec<i64> = []
+    for _ in 0u64..proc.code.len() {
+        pc_labels.push(buf.new_label())
+        depths.push(-1i64)
+    }
+
+    let sp: u32 = 0u32
+    let falls_through = true
+
+    for pc in 0u64..proc.code.len() {
+        if !falls_through && depths[pc] >= 0i64 { sp = depths[pc].to_u32() }
+        if !merge_depth(mut depths, pc.to_u32(), sp) { return .Err(.UnsupportedInstr) }
+        falls_through = true
+        buf.bind(pc_labels[pc])
+        let ins = proc.code[pc].clone()
+        match ins {
+            .LoadConst { val } => {
+                let imm = const_as_i64(val) ?? { return .Err(.UnsupportedInstr) }
+                if sp >= A64_STACK_SLOTS { return .Err(.UnsupportedInstr) }
+                buf.mov_imm64(0u32, imm)
+                buf.store_slot(0u32, locals_n + sp)
+                sp += 1u32
+            }
+            .LoadLocal { slot } => {
+                if sp >= A64_STACK_SLOTS { return .Err(.UnsupportedInstr) }
+                buf.load_slot(0u32, slot)
+                buf.store_slot(0u32, locals_n + sp)
+                sp += 1u32
+            }
+            .StoreLocal { slot } => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                sp -= 1u32
+                buf.load_slot(0u32, locals_n + sp)
+                buf.store_slot(0u32, slot)
+            }
+            .Add | .Sub | .Mul | .IntDiv | .Mod | .And | .Or | .Xor | .CmpEq | .CmpNe | .CmpLt | .CmpLe | .CmpGt | .CmpGe => {
+                if sp < 2u32 { return .Err(.StackUnderflow) }
+                sp -= 1u32
+                buf.load_slot(1u32, locals_n + sp)
+                buf.load_slot(0u32, locals_n + sp - 1u32)
+                match ins {
+                    .Add => buf.add_x(0u32, 0u32, 1u32)
+                    .Sub => buf.sub_x(0u32, 0u32, 1u32)
+                    .Mul => buf.mul_x(0u32, 0u32, 1u32)
+                    .IntDiv => buf.sdiv_x(0u32, 0u32, 1u32)
+                    .Mod => {
+                        // Remainder, forced to 0 for a zero divisor like the x86-64 backend.
+                        buf.sdiv_x(2u32, 0u32, 1u32)
+                        buf.msub_x(0u32, 2u32, 1u32, 0u32)
+                        buf.cmp_x(1u32, XZR)
+                        buf.csel_x(0u32, XZR, 0u32, .Eq)
+                    }
+                    .And => buf.and_x(0u32, 0u32, 1u32)
+                    .Or => buf.orr_x(0u32, 0u32, 1u32)
+                    .Xor => buf.eor_x(0u32, 0u32, 1u32)
+                    .CmpEq => buf.compare(.Eq)
+                    .CmpNe => buf.compare(.Ne)
+                    .CmpLt => buf.compare(.Lt)
+                    .CmpLe => buf.compare(.Le)
+                    .CmpGt => buf.compare(.Gt)
+                    .CmpGe => buf.compare(.Ge)
+                    _ => {}
+                }
+                buf.store_slot(0u32, locals_n + sp - 1u32)
+            }
+            .Neg | .Not => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                buf.load_slot(0u32, locals_n + sp - 1u32)
+                if ins is .Neg { buf.neg_x(0u32, 0u32) } else { buf.mvn_x(0u32, 0u32) }
+                buf.store_slot(0u32, locals_n + sp - 1u32)
+            }
+            .Jump { target } => {
+                if !merge_depth(mut depths, target, sp) { return .Err(.UnsupportedInstr) }
+                buf.jmp(pc_labels[target.to_u64()])
+                falls_through = false
+            }
+            .JumpIfFalse { target } | .JumpIfTrue { target } => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                sp -= 1u32
+                if !merge_depth(mut depths, target, sp) { return .Err(.UnsupportedInstr) }
+                buf.load_slot(0u32, locals_n + sp)
+                let lbl = pc_labels[target.to_u64()]
+                if ins is .JumpIfFalse { .. } { buf.cbz_x(0u32, lbl) } else { buf.cbnz_x(0u32, lbl) }
+            }
+            .Pop => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                sp -= 1u32
+            }
+            .Dup => {
+                if sp == 0u32 { return .Err(.StackUnderflow) }
+                if sp >= A64_STACK_SLOTS { return .Err(.UnsupportedInstr) }
+                buf.load_slot(0u32, locals_n + sp - 1u32)
+                buf.store_slot(0u32, locals_n + sp)
+                sp += 1u32
+            }
+            .Return { has_val } => {
+                if has_val {
+                    if sp == 0u32 { return .Err(.StackUnderflow) }
+                    sp -= 1u32
+                    buf.load_slot(0u32, locals_n + sp)
+                } else {
+                    buf.mov_imm64(0u32, 0i64)
+                }
+                buf.epilogue()
+                falls_through = false
+            }
+            .Nop => {}
+            _ => return .Err(.UnsupportedInstr)
+        }
+    }
+    buf.mov_imm64(0u32, 0i64)
+    buf.epilogue()
+    match buf.finish() {
+        .Ok(bytes) => .Ok(bytes)
+        .Err(_) => .Err(.LabelError)
+    }
+}
+
+fn Arm64Buf.compare(mut b: Arm64Buf, cc: CondA64) {
+    b.cmp_x(0u32, 1u32)
+    b.csetm_x(0u32, cc)
+}

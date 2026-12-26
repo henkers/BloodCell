@@ -52,6 +52,18 @@ static void wx_free(void *p, size_t mapped_len) {
 }
 #endif
 
+/* Architecture this process executes, fixed at compile time (so a translated x86-64
+ * process correctly reports x86-64): 1 = x86-64, 2 = ARM64, 0 = no JIT backend. */
+int32_t bc_jit_arch(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return 1;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return 2;
+#else
+    return 0;
+#endif
+}
+
 typedef struct bc_jit_arena {
     void *rx;
     size_t mapped_len;

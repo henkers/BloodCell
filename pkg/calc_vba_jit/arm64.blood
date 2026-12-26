@@ -1,14 +1,55 @@
 namespace calc_vba_jit
 
-// Pure-Blood AArch64 (ARM64) machine code encoder modeled on Blood's `compiler/asm/arm64.blood`
-// for cross-target codegen validation and ARM64 ELF64 / Mach-O 64 AOT emission.
+// Pure-Blood AArch64 (ARM64) machine code encoder modeled on Blood's `compiler/asm/arm64.blood`.
+// Supports AAPCS64 frame setup, `[sp + slot * 8]` slots, 64-bit integer arithmetic,
+// comparisons, and backpatched PC-relative branches. Register 31 is `XZR` in the
+// arithmetic forms and `SP` in the load/store forms.
+
+/// Condition codes (flipping bit 0 inverts the condition).
+@derive(Copy, Eq, Show)
+pub enum CondA64 {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+fn CondA64.code(c: CondA64) -> u32 {
+    match c {
+        .Eq => 0u32
+        .Ne => 1u32
+        .Ge => 10u32
+        .Lt => 11u32
+        .Gt => 12u32
+        .Le => 13u32
+    }
+}
+
+const XZR: u32 = 31u32
+
+/// Largest slot index reachable by the scaled 12-bit offset of `LDR`/`STR`.
+pub const ARM64_MAX_SLOTS: u32 = 4095u32
 
 pub struct Arm64Buf {
     pub words: Vec<u32>
+    pub labels: Vec<i64>
+    pub fixups: Vec<(u64, u32)> // (word index, label_id)
 }
 
 pub fn Arm64Buf.new() -> Arm64Buf {
-    Arm64Buf { words: [] }
+    Arm64Buf { words: [], labels: [], fixups: [] }
+}
+
+pub fn Arm64Buf.new_label(mut b: Arm64Buf) -> u32 {
+    let id = b.labels.len().to_u32()
+    b.labels.push(-1i64)
+    id
+}
+
+pub fn Arm64Buf.bind(mut b: Arm64Buf, lbl: u32) {
+    b.labels[lbl.to_u64()] = b.words.len().to_i64()
 }
 
 pub fn Arm64Buf.emit(mut b: Arm64Buf, inst: u32) {
@@ -38,6 +79,106 @@ pub fn Arm64Buf.movz_x(mut b: Arm64Buf, rd: u32, imm16: u16) {
 /// `RET` (X30)
 pub fn Arm64Buf.ret(mut b: Arm64Buf) {
     b.emit(0xD65F03C0u32)
+}
+
+/// Three-register form shared by the shifted-register data-processing instructions.
+fn Arm64Buf.rrr(mut b: Arm64Buf, op: u32, rd: u32, rn: u32, rm: u32) {
+    b.emit(op | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+pub fn Arm64Buf.and_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32) { b.rrr(0x8A000000u32, rd, rn, rm) }
+pub fn Arm64Buf.orr_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32) { b.rrr(0xAA000000u32, rd, rn, rm) }
+pub fn Arm64Buf.eor_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32) { b.rrr(0xCA000000u32, rd, rn, rm) }
+pub fn Arm64Buf.neg_x(mut b: Arm64Buf, rd: u32, rm: u32) { b.sub_x(rd, XZR, rm) }
+pub fn Arm64Buf.mvn_x(mut b: Arm64Buf, rd: u32, rm: u32) { b.rrr(0xAA200000u32, rd, XZR, rm) }
+
+/// `SDIV Xd, Xn, Xm` (a zero divisor yields 0, it does not fault)
+pub fn Arm64Buf.sdiv_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32) { b.rrr(0x9AC00C00u32, rd, rn, rm) }
+
+/// `MSUB Xd, Xn, Xm, Xa` (`Xd = Xa - Xn * Xm`)
+pub fn Arm64Buf.msub_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32, ra: u32) {
+    b.rrr(0x9B008000u32 | ((ra & 31u32) << 10u32), rd, rn, rm)
+}
+
+/// `CMP Xn, Xm`
+pub fn Arm64Buf.cmp_x(mut b: Arm64Buf, rn: u32, rm: u32) { b.rrr(0xEB000000u32, XZR, rn, rm) }
+
+/// `CSEL Xd, Xn, Xm, cond` (`Xd = cond ? Xn : Xm`)
+pub fn Arm64Buf.csel_x(mut b: Arm64Buf, rd: u32, rn: u32, rm: u32, cc: CondA64) {
+    b.rrr(0x9A800000u32 | (cc.code() << 12u32), rd, rn, rm)
+}
+
+/// `CSETM Xd, cond` (`Xd = cond ? -1 : 0`, i.e. VBA True/False)
+pub fn Arm64Buf.csetm_x(mut b: Arm64Buf, rd: u32, cc: CondA64) {
+    b.rrr(0xDA800000u32 | ((cc.code() ^ 1u32) << 12u32), rd, XZR, XZR)
+}
+
+/// Loads any 64-bit constant: `MOVZ`/`MOVN` for the low half-word, then `MOVK` where needed.
+pub fn Arm64Buf.mov_imm64(mut b: Arm64Buf, rd: u32, imm: i64) {
+    let u = imm.to_u64()
+    let neg = imm < 0i64
+    let fill = if neg { 0xFFFFu32 } else { 0u32 }
+    let low = (u & 0xFFFFu64).to_u32()
+    let op = if neg { 0x92800000u32 } else { 0xD2800000u32 }
+    b.emit(op | ((low ^ fill) << 5u32) | (rd & 31u32))
+    for hw in 1u32..4u32 {
+        let part = ((u >> (hw * 16u32).to_u64()) & 0xFFFFu64).to_u32()
+        if part != fill {
+            b.emit(0xF2800000u32 | (hw << 21u32) | (part << 5u32) | (rd & 31u32))
+        }
+    }
+}
+
+/// `LDR Xt, [SP, #slot * 8]`
+pub fn Arm64Buf.load_slot(mut b: Arm64Buf, rt: u32, slot: u32) {
+    b.emit(0xF94003E0u32 | ((slot & 0xFFFu32) << 10u32) | (rt & 31u32))
+}
+
+/// `STR Xt, [SP, #slot * 8]`
+pub fn Arm64Buf.store_slot(mut b: Arm64Buf, rt: u32, slot: u32) {
+    b.emit(0xF90003E0u32 | ((slot & 0xFFFu32) << 10u32) | (rt & 31u32))
+}
+
+/// Saves FP/LR and reserves `frame_bytes` (16-byte aligned, below 16 MiB).
+pub fn Arm64Buf.prologue(mut b: Arm64Buf, frame_bytes: u32) {
+    b.emit(0xA9BF7BFDu32) // stp x29, x30, [sp, #-16]!
+    b.emit(0x910003FDu32) // mov x29, sp
+    let hi = (frame_bytes >> 12u32) & 0xFFFu32
+    if hi != 0u32 { b.emit(0xD14003FFu32 | (hi << 10u32)) } // sub sp, sp, #hi, lsl #12
+    b.emit(0xD10003FFu32 | ((frame_bytes & 0xFFFu32) << 10u32)) // sub sp, sp, #lo
+}
+
+pub fn Arm64Buf.epilogue(mut b: Arm64Buf) {
+    b.emit(0x910003BFu32) // mov sp, x29
+    b.emit(0xA8C17BFDu32) // ldp x29, x30, [sp], #16
+    b.ret()
+}
+
+fn Arm64Buf.branch(mut b: Arm64Buf, op: u32, lbl: u32) {
+    b.fixups.push((b.words.len(), lbl))
+    b.emit(op)
+}
+
+pub fn Arm64Buf.jmp(mut b: Arm64Buf, lbl: u32) { b.branch(0x14000000u32, lbl) }
+pub fn Arm64Buf.cbz_x(mut b: Arm64Buf, rt: u32, lbl: u32) { b.branch(0xB4000000u32 | (rt & 31u32), lbl) }
+pub fn Arm64Buf.cbnz_x(mut b: Arm64Buf, rt: u32, lbl: u32) { b.branch(0xB5000000u32 | (rt & 31u32), lbl) }
+
+/// Resolves branches and returns the code. Refuses unbound labels and targets out of
+/// range (`B` reaches +/-2^25 words, `CBZ`/`CBNZ` +/-2^18) instead of truncating them.
+pub fn Arm64Buf.finish(mut b: Arm64Buf) -> Result<Vec<u8>, str> {
+    for fx in b.fixups {
+        let pos = fx.0
+        let target = b.labels[fx.1.to_u64()]
+        if target < 0i64 { return .Err("unbound JIT label") }
+        let rel = target - pos.to_i64()
+        let op = b.words[pos]
+        let is_b = (op & 0xFC000000u32) == 0x14000000u32
+        let limit = if is_b { 0x2000000i64 } else { 0x40000i64 }
+        if rel < -limit || rel >= limit { return .Err("JIT branch out of range") }
+        let bits = (rel.to_u64() & 0xFFFFFFFFu64).to_u32()
+        b.words[pos] = if is_b { op | (bits & 0x3FFFFFFu32) } else { op | ((bits & 0x7FFFFu32) << 5u32) }
+    }
+    .Ok(b.to_bytes())
 }
 
 pub fn Arm64Buf.to_bytes(b: Arm64Buf) -> Vec<u8> {
