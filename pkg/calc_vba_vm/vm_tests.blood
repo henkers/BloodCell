@@ -39,10 +39,15 @@ test "VbaHal blocks traversal and disabled macros" {
 }
 
 test "real DnaCalc .xlsm corpus loads, extracts, and parses" {
-    let base = "/home/antigravity/DnaCalc/DnaCalc/crates/calc-vba/tests/corpus/inbook"
     let files: Vec<str> = ["dna-simple.xlsm", "oxvba-controlflow.xlsm", "oxvba-error-handling.xlsm"]
     let budgets = calc_security.LoadBudgets.default()
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dnacalc = std.sys.Env.var("DNACALC_DIR") ?? {
+            let _ = dbg("set DNACALC_DIR to a checkout of https://github.com/DnaCalc/DnaCalc")
+            assert false
+            return
+        }
+        let base = "${dnacalc}/crates/calc-vba/tests/corpus/inbook"
         for fnm in files {
             let bytes = (try std.sys.Fs.read("${base}/${fnm}")).ok() ?? { assert false; return }
             let doc = calc_doc.read_xlsx(bytes.view_of(), budgets).ok() ?? { assert false; return }

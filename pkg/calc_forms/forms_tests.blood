@@ -40,9 +40,14 @@ test "FormScene cycle rejection, PNG IHDR bounds, OFORMS roundtrip, and safe cod
 }
 
 test "real DnaCalc planner.xlsm UserForm streams discovered" {
-    let path = "/home/antigravity/DnaCalc/DnaCalc/crates/calc-host-vba/tests/fixtures/calcforms/planner.xlsm"
     let budgets = calc_security.LoadBudgets.default()
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dnacalc = std.sys.Env.var("DNACALC_DIR") ?? {
+            let _ = dbg("set DNACALC_DIR to a checkout of https://github.com/DnaCalc/DnaCalc")
+            assert false
+            return
+        }
+        let path = "${dnacalc}/crates/calc-host-vba/tests/fixtures/calcforms/planner.xlsm"
         let bytes = (try std.sys.Fs.read(path)).ok() ?? { assert false; return }
         let doc = calc_doc.read_xlsx(bytes.view_of(), budgets).ok() ?? { assert false; return }
         assert doc.vba.has_vba

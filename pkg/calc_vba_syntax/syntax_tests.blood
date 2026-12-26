@@ -12,9 +12,14 @@ test "parse VBA module withOption Explicit, loop, Select Case, Error handler" {
 }
 
 test "extract real DnaCalc dna-simple.xlsm vbaProject.bin" {
-    let path = "/home/antigravity/DnaCalc/DnaCalc/crates/calc-vba/tests/corpus/inbook/dna-simple.xlsm"
     let budgets = calc_security.LoadBudgets.default()
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dnacalc = std.sys.Env.var("DNACALC_DIR") ?? {
+            let _ = dbg("set DNACALC_DIR to a checkout of https://github.com/DnaCalc/DnaCalc")
+            assert false
+            return
+        }
+        let path = "${dnacalc}/crates/calc-vba/tests/corpus/inbook/dna-simple.xlsm"
         let bytes = (try std.sys.Fs.read(path)).ok() ?? { assert false; return }
         let doc = calc_doc.read_xlsx(bytes.view_of(), budgets).ok() ?? { assert false; return }
         assert doc.vba.has_vba

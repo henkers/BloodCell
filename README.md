@@ -51,6 +51,14 @@ Clean-sheet, MIT-licensed re-implementation of the **DNA Calc** Excel-compatible
 
 ## Quickstart
 
+Some tests and `verify_core` read sample workbooks and Excel reference results from a
+[DnaCalc](https://github.com/DnaCalc/DnaCalc) checkout. Point `DNACALC_DIR` at it:
+
+```bash
+git clone --depth 1 https://github.com/DnaCalc/DnaCalc.git ../DnaCalc
+export DNACALC_DIR="$PWD/../DnaCalc"
+```
+
 ```bash
 export PATH="$HOME/.local/blood:$PATH"
 blood pkg lock

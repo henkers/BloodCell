@@ -69,7 +69,10 @@ fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let base = std.sys.Env.arg(0u64) ?? "/home/antigravity/DnaCalc/DnaCalc"
+    let base = std.sys.Env.arg(0u64) ?? std.sys.Env.var("DNACALC_DIR") ?? {
+        let _ = try std.sys.Stdio.write_out("usage: verify_core <DnaCalc checkout> (or set DNACALC_DIR)\n")
+        return 2u8
+    }
     // 1. x87_excel_ground_truth.tsv (252 rows: OP \t IN_HEX \t OUT_HEX)
     let gt_text = read_text("${base}/crates/calc-func/src/ported/excel_numeric/x87_excel_ground_truth.tsv") catch {
         _ => { let _ = try std.sys.Stdio.write_out("error: cannot read x87_excel_ground_truth.tsv\n"); return 1u8 }

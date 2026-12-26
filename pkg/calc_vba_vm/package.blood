@@ -1,4 +1,4 @@
-/// `calc_vba_vm`: Pure-Blood VBA VM3 runtime (`caps: []`, `test_caps: [.Fs]`):
+/// `calc_vba_vm`: Pure-Blood VBA VM3 runtime (`caps: []`, `test_caps: [.Env, .Fs]`):
 /// - Full VBA `Variant` tags (Empty..UDT/Array/Object/Nothing) + UTF-16/BSTR helpers
 /// - Core VBA stdlib + budgeted `pkg/regex` RegExp engine + `Err` object
 /// - Capability-injected `VbaHal` (zero ambient FS/net/shell, `calc_security` checks)
@@ -8,7 +8,7 @@ Package {
     name: "calc_vba_vm"
     src: "."
     caps: []
-    test_caps: [.Fs]
+    test_caps: [.Env, .Fs]
     deps: [
         Dep { name: "calc_value" }
         Dep { name: "calc_security" }

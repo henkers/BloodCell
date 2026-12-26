@@ -103,9 +103,14 @@ test "ovba and fat cycle guards" {
 
 test "real dnacalc fixtures load" {
     let budgets = calc_security.LoadBudgets.default()
-    let base = "/home/antigravity/DnaCalc/DnaCalc/crates/calc-doc/tests/fixtures"
 
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dnacalc = std.sys.Env.var("DNACALC_DIR") ?? {
+            let _ = dbg("set DNACALC_DIR to a checkout of https://github.com/DnaCalc/DnaCalc")
+            assert false
+            return
+        }
+        let base = "${dnacalc}/crates/calc-doc/tests/fixtures"
         let xlsx_b = (try std.sys.Fs.read("${base}/dc_5sr/features.xlsx")).ok() ?? { assert false; return }
         let xdoc = read_xlsx(xlsx_b.view_of(), budgets).ok() ?? { assert false; return }
         assert xdoc.sheets.len() >= 1u64
